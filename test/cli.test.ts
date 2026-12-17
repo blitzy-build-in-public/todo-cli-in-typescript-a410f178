@@ -1,21 +1,46 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { main, USAGE, type CliIo } from "../src/cli.js";
 import { load } from "../src/store.js";
 
 // Compact, with no trailing newline: a save writes two-space indentation and a newline, so any rewrite changes
 // these bytes.
 const SEED =
-  '{"nextId":3,"tasks":[{"id":1,"title":"Buy milk","done":true,"createdAt":"2026-01-01T00:00:00.000Z"},' +
-  '{"id":2,"title":"Call Sam","done":false,"createdAt":"2026-01-01T00:00:00.000Z"}]}';
+  "{\"nextId\":3,\"tasks\":[{\"id\":1,\"title\":\"Buy milk\",\"done\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}," +
+  "{\"id\":2,\"title\":\"Call Sam\",\"done\":false,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}]}";
 const NOW = "2026-01-01T00:00:00.000Z";
 
 interface Result { code: number; stdout: string; stderr: string }
 
 let dir: string;
 let file: string;
+
+const CHECKOUT = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
+
+/** Throws unless `os.tmpdir()` is absolute and names a directory outside the checkout, so no test writes there. */
+function checkTempBase(): void {
+  const base = os.tmpdir();
+  // path.join collapses ".." before any symlink is followed, so check the directory mkdtemp will actually use.
+  const parent = path.dirname(path.join(base, "todo-test-"));
+  if (!path.isAbsolute(base) || !path.isAbsolute(parent)) throw new Error(`temp directory is not absolute: ${base}`);
+  // Filesystem identity, not path text, decides containment: case rules differ per volume, so folding case would
+  // equate distinct directories on a case-sensitive one, and symlinks or aliases could hide the checkout.
+  const checkout = fs.statSync(CHECKOUT, { bigint: true });
+  // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
+  for (let ancestor = fs.realpathSync.native(parent); ; ancestor = path.dirname(ancestor)) {
+    const id = fs.statSync(ancestor, { bigint: true });
+    if (id.dev === checkout.dev && id.ino === checkout.ino) {
+      throw new Error(`temp directory is inside the checkout ${CHECKOUT}: ${base}`);
+    }
+    if (path.dirname(ancestor) === ancestor) return;
+  }
+}
+
+// Once per file: a failing beforeAll skips every test, so no beforeEach allocates and no afterEach sees an unset dir.
+beforeAll(checkTempBase);
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"));
@@ -26,7 +51,7 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function run(args: readonly string[], env: CliIo["env"] = { TODO_FILE: file }): Result {
+function run(args: readonly string[], env: CliIo["env"] = { TODO_FILE: file }, overrides: Partial<CliIo> = {}): Result {
   const out: string[] = [];
   const err: string[] = [];
   const io: CliIo = {
@@ -35,6 +60,7 @@ function run(args: readonly string[], env: CliIo["env"] = { TODO_FILE: file }): 
     stdout: (text) => { out.push(text); },
     stderr: (text) => { err.push(text); },
     now: () => new Date(NOW),
+    ...overrides,
   };
   const code = main(args, io);
   return { code, stdout: out.join(""), stderr: err.join("") };
@@ -51,7 +77,10 @@ function readable(p: string): boolean {
   }
 }
 
-/** Asserts a failed run whose stderr is one line: `prefix`, a non-empty remainder, and no stack frame. */
+/**
+ * Asserts a failed run whose stderr is exactly one LF-terminated line, `prefix` and a non-empty remainder, with no CR
+ * and no stack-frame line.
+ */
 function expectErrorLine(r: Result, prefix: string): void {
   expect(r.code).toBe(1);
   expect(r.stdout).toBe("");
@@ -59,7 +88,9 @@ function expectErrorLine(r: Result, prefix: string): void {
   expect(r.stderr.slice(prefix.length).trim()).not.toBe("");
   expect(r.stderr.endsWith("\n")).toBe(true);
   expect(r.stderr.split("\n")).toHaveLength(2);
-  expect(r.stderr).not.toContain("    at ");
+  expect(r.stderr).not.toContain("\r");
+  // Only a line that begins with a frame is one; the same text inside a path or message is not.
+  expect(r.stderr).not.toMatch(/(?:^|\n) {4}at /);
 }
 
 // Node's fs messages begin with the libuv code; the OS prose after it differs between systems and is not asserted.
@@ -115,11 +146,11 @@ describe("error and edge cases", () => {
   it("unknown command prints the error and usage", () => {
     fs.writeFileSync(file, SEED);
     const before = bytes(file);
-    expect(run(["frobnicate"])).toEqual(failure('Error: unknown command "frobnicate"\n' + USAGE));
+    expect(run(["frobnicate"])).toEqual(failure("Error: unknown command \"frobnicate\"\n" + USAGE));
     expect(bytes(file).equals(before)).toBe(true);
   });
 
-  it('list on a missing file prints "No tasks." and does not create it', () => {
+  it("list on a missing file prints \"No tasks.\" and does not create it", () => {
     expect(run(["list"])).toEqual(success("No tasks.\n"));
     expect(fs.existsSync(file)).toBe(false);
     expect(fs.readdirSync(dir)).toEqual([]);
@@ -142,7 +173,7 @@ describe("error and edge cases", () => {
   });
 
   it("corrupt file is reported and never overwritten: wrong shape", () => {
-    fs.writeFileSync(file, '{"nextId":"1","tasks":[]}');
+    fs.writeFileSync(file, "{\"nextId\":\"1\",\"tasks\":[]}");
     const before = bytes(file);
     const expected = failure(`Error: cannot read ${path.resolve(file)}: nextId must be a positive integer\n`);
     for (const args of [["add", "x"], ["list"]]) {
@@ -205,7 +236,7 @@ describe("error and edge cases", () => {
   });
 
   it("add fails when ids are exhausted", () => {
-    fs.writeFileSync(file, '{"nextId":9007199254740991,"tasks":[]}');
+    fs.writeFileSync(file, "{\"nextId\":9007199254740991,\"tasks\":[]}");
     const before = bytes(file);
     expect(run(["add", "x"])).toEqual(failure("Error: no more task ids available\n"));
     expect(bytes(file).equals(before)).toBe(true);
@@ -241,6 +272,20 @@ describe("help and dispatch", () => {
   it("-h, help and inherited names are unknown commands", () => {
     for (const name of ["-h", "help", "constructor", "ADD"]) {
       expect(run([name])).toEqual(failure(`Error: unknown command "${name}"\n` + USAGE));
+    }
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it("an unknown name shows its line breaks as escapes, keeping the error on one line", () => {
+    // Every store access starts with io.cwd(), so a throwing cwd turns any access into a different result.
+    const cwd = (): string => { throw new Error("the store must not be accessed"); };
+    const names: [string, string][] = [
+      ["frob\r\nnicate", "frob\\r\\nnicate"],
+      ["a\rb\nc", "a\\rb\\nc"],
+      ["tab\there\u001b", "tab\there\u001b"],
+    ];
+    for (const [name, shown] of names) {
+      expect(run([name], undefined, { cwd })).toEqual(failure(`Error: unknown command "${shown}"\n` + USAGE));
     }
     expect(fs.readdirSync(dir)).toEqual([]);
   });
@@ -296,6 +341,23 @@ describe("defaults and injection", () => {
     expect(run(["add", "Buy\nmilk"])).toEqual(success("Added task 1: Buy\nmilk\n"));
     expect(load(file).tasks[0]?.title).toBe("Buy\nmilk");
     expect(run(["list"])).toEqual(success("[ ] 1 Buy milk\n"));
+  });
+});
+
+describe("error translation", () => {
+  const thrown: [string, () => unknown, string][] = [
+    ["an Error", () => new Error("uv_cwd"), "uv_cwd"],
+    ["a string", () => "boom", "boom"],
+    ["a null-prototype object", () => Object.create(null) as unknown, "unknown error"],
+  ];
+  it.each(thrown)("a working-directory failure that throws %s becomes one diagnostic", (_label, make, text) => {
+    expect(run(["add", "x"], undefined, { cwd: () => { throw make(); } })).toEqual(failure(`Error: ${text}\n`));
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it("a failing clock is not reported as a command or storage failure", () => {
+    expect(() => run(["list"], undefined, { now: () => new Date(Number.NaN) })).toThrow(RangeError);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });
 
