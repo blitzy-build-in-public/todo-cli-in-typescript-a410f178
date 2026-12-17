@@ -16,7 +16,7 @@ Then `npm link` makes the `todo` command available. Without linking, `node dist/
 - `todo add <title...>`: add a task. The arguments are joined with single spaces and trimmed.
 - `todo list`: list tasks in ascending id order, `[ ]` when open and `[x]` when done, or `No tasks.` when there are none.
 - `todo done <id>`: mark a task as done. A task that is already done prints `Task <id> is already done`.
-- `todo remove <id>`: remove a task. Ids are never reused.
+- `todo remove <id>`: remove a task. Its id is not recycled, provided commands run one at a time and nothing else edits the file.
 - `todo --help`, or `todo` with no command: show the usage text.
 
 A session in an empty directory, with `TODO_FILE` unset:
@@ -37,7 +37,7 @@ $ todo list
 [x] 1 Buy milk
 ```
 
-Success output goes to stdout with exit code 0. Errors go to stderr with exit code 1: for example, `todo done 99` prints `Error: no task with id 99`, and other messages include `Error: title is required` and `Error: id must be a positive integer`.
+Success output goes to stdout with exit code 0. Errors go to stderr with exit code 1: for example, `todo done 99` prints `Error: no task with id 99`, and other messages include `Error: title is required`, `Error: id must be a positive integer` and `Error: unknown command "<name>"` followed by the usage text.
 
 ## Storage
 
