@@ -1,13 +1,12 @@
-/** A stored task. `id` is a positive integer that is never reused; `createdAt` is an ISO 8601 UTC timestamp. */
+/** A stored task. `id` is a positive integer, never reused while commands run one at a time and nothing else
+ * edits the file; `createdAt` is an ISO 8601 UTC timestamp. */
 export interface Task { id: number; title: string; done: boolean; createdAt: string }
 
 /** The task file's contents. `nextId` is the next id to allocate and is greater than every stored task id. */
 export interface TodoData { nextId: number; tasks: Task[] }
 
-/**
- * The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells
- * the caller to save `data`. On failure, `error` is the message without the `Error: ` prefix.
- */
+/** The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells
+ * the caller to save `data`. On failure, `error` is the message without the `Error: ` prefix. */
 export type CommandResult =
   | { ok: true; data: TodoData; changed: boolean; output: string }
   | { ok: false; error: string };
@@ -23,7 +22,7 @@ function add(data: TodoData, args: readonly string[], now: string): CommandResul
   // Allocation stops here: the highest id ever issued is 9007199254740990 and the highest stored nextId is
   // 9007199254740991, both safe integers that load accepts, so no file is written that load would reject
   // and no id can wrap around to an earlier one.
-  if (data.nextId >= Number.MAX_SAFE_INTEGER) return { ok: false, error: "no more task ids available" };
+  if (data.nextId === Number.MAX_SAFE_INTEGER) return { ok: false, error: "no more task ids available" };
   const task: Task = { id: data.nextId, title, done: false, createdAt: now };
   return {
     ok: true,
@@ -71,10 +70,8 @@ function remove(data: TodoData, args: readonly string[]): CommandResult {
   return { ok: true, data: { nextId: data.nextId, tasks }, changed: true, output: `Removed task ${id}` };
 }
 
-/**
- * The command table, keyed by command name. Errors: `add` reports `title is required` or `no more task ids
- * available`; `done` and `remove` report `id must be a positive integer` or `no task with id <id>`.
- */
+/** The command table, keyed by command name. Errors: `add` reports `title is required` or `no more task ids available`;
+ * `done` and `remove` report `id must be a positive integer` or `no task with id <id>`. */
 export const commands: Readonly<Record<"add" | "list" | "done" | "remove", Command>> = Object.freeze({
   add,
   list,
