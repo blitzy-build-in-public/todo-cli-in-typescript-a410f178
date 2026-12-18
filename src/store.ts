@@ -14,6 +14,7 @@ const attempt = <T>(step: () => T): T | undefined => { try { return step(); } ca
 const isTimestamp = (v: unknown): v is string => typeof v === "string" && timestampPattern.test(v)
   && Number.isFinite(Date.parse(v)) && new Date(Date.parse(v)).toISOString() === v;
 
+// latin1 maps each byte to one char, so link text that is not UTF-8 survives the walk byte for byte.
 function linkEnd(p: string, hops = 0): [string, string] {
   const link = hops < 40 ? attempt(() => readlinkSync(Buffer.from(p, "latin1"), "latin1")) : undefined;
   if (link === undefined) return [path.dirname(p), Buffer.from(path.basename(p), "latin1").toString()];
@@ -53,7 +54,7 @@ export function load(file: string): TodoData {
   try {
     // Non-blocking (where defined), so a FIFO opens without waiting for a writer and is refused before any read.
     fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    if (!fstatSync(fd).isFile() && !fstatSync(fd).isDirectory()) throw corrupt(file, "not a regular file");
+    const kind = fstatSync(fd); if (!kind.isFile() && !kind.isDirectory()) throw corrupt(file, "not a regular file");
     for (let n = 1; n > 0 && size <= maxBytes; size += n) n = readSync(fd, bytes, size, bytes.length - size, null);
   } catch (err: unknown) {
     if (fd >= 0) attempt(() => closeSync(fd));
@@ -73,8 +74,8 @@ export function load(file: string): TodoData {
 /** Saves `data` as two-space-indented JSON and a newline to `.todo-<suffix>.tmp` beside `file`, then renames it over
  * `file`, never written in place; a symlink there is replaced, not followed. `suffix` (default 12 random hex digits)
  * must return `[A-Za-z0-9_-]+`. Before creating anything, throws what `suffix` throws (default random source included),
- * `... larger than 16777216 bytes`, `invalid temporary file suffix`, `temporary file name collides` or, off Windows,
- * `... writable by others ...`; else Node's `fs` error, after best-effort removal of any temporary file it made. */
+ * `... larger than 16777216 bytes`, `invalid temporary file suffix` or `temporary file name collides`; else Node's `fs`
+ * error, after best-effort removal of any temporary file it made. */
 export function save(file: string, data: TodoData, suffix: () => string = () => randomBytes(6).toString("hex")): void {
   const tasks = data.tasks.map(({ id, title, done, createdAt }): Task => ({ id, title, done, createdAt }));
   const text = JSON.stringify({ nextId: data.nextId, tasks }, null, 2) + "\n", size = Buffer.byteLength(text);
@@ -85,7 +86,7 @@ export function save(file: string, data: TodoData, suffix: () => string = () => 
   const tmp = path.join(path.dirname(file), ".todo-" + id + ".tmp");
   // A fresh candidate that an absent `file`, or the dangling link it is, names would be written in place, so equal
   // normalized leaves are refused when their directories share an identity or the link end's cannot be stat'ed, and
-  // on Windows, conservatively, possible 8.3 aliases. Others could swap ours in a world-writable non-sticky directory.
+  // on Windows, conservatively, possible 8.3 aliases.
   const win = path.sep === "\\";
   const parent = statSync(path.dirname(file), { bigint: true });
   const [dir, leaf] = linkEnd(Buffer.from(file).toString("latin1"));
@@ -96,8 +97,6 @@ export function save(file: string, data: TodoData, suffix: () => string = () => 
   const short = win && here && !attempt(() => statSync(file)) && alias.test(norm(leaf));
   if (short || (here ? [file, leaf] : [file]).some((p) => norm(path.basename(p)) === norm(path.basename(tmp)))) {
     throw new Error(`temporary file name collides with ${path.resolve(file)}`);
-  } else if (!win && (parent.mode & 0o1002n) === 0o2n) {
-    throw new Error(`temporary file directory ${path.resolve(tmp, "..")} is writable by others without the sticky bit`);
   }
   // Exclusive; owner-only where POSIX mode bits apply. If it fails nothing was acquired, so a same-named file is kept.
   const fd = openSync(tmp, "wx", 0o600);

@@ -334,23 +334,6 @@ function visibleRealPath(given: string): string | undefined {
   }
 }
 
-// statfs(2) f_type magic numbers, from Linux's include/uapi/linux/magic.h and, for JFS and zfs, their own sources, of
-// filesystems that keep their writes in themselves, at the directory's own place: local disk filesystems, tmpfs and
-// ramfs. A write to one lands on the device the identity and place checks examined.
-const localFilesystems = new Set([
-  0xef53, // ext2, ext3, ext4
-  0x58465342, // xfs
-  0x9123683e, // btrfs
-  0x01021994, // tmpfs
-  0xf2f52010, // f2fs
-  0x2fc12fc1, // zfs
-  0xca451a4e, // bcachefs
-  0x52654973, // ReiserFS
-  0x3434, // NILFS
-  0x3153464a, // JFS
-  0x858458f6, // ramfs
-]);
-
 // overlayfs's f_type. An overlay's writes land in the upper and work directories its mount record names.
 const overlayFilesystem = 0x794c7630;
 
@@ -365,19 +348,20 @@ function filesystemType(directory: string): number {
  * (`path.join` collapses `..` before symlinks resolve), once checks that write nothing place it outside the checkout.
  * It is refused when it or an ancestor shares a device and inode with a directory the checkout walk read, as a symlink,
  * junction, case variant or visible bind alias of one does. On Linux it is also refused when its place, read from the
- * mount serving it, lies within that of the checkout or of a mount inside it, covered mounts included, and when
- * `statfs` reports neither a listed local filesystem nor an overlay; an overlay's upper and work directories, as this
- * process resolves its mount options, are held to the same checks. Limits: a layer this process cannot see is judged
- * only by the deepest visible directory on the path its option text names. Without readable mount records, or with
- * checkout fdinfo that is unavailable or names no mount, the place checks are skipped, and an overlay is refused, as
- * are a temp parent sharing a device with any directory the checkout walk read and a checkout holding a directory on
- * another device; an alias of a hidden checkout directory on a device no walked directory has, as under a mount from
- * the checkout root's own device stacked over another mount, still goes undetected. Off Linux, the identity
- * checks alone establish the backing, so neither a directory hidden beneath a mount inside the checkout nor a view
- * whose writes land elsewhere is detected. A relative `os.tmpdir()` is refused. Other errors propagate, except
- * unavailable procfs and an unresolvable layer path, handled as above, and a checkout directory removed mid-walk,
- * which is skipped. It runs in `beforeAll`, so a refusal is a setup failure: the run fails and Vitest reports the
- * file's tests as skipped, with no fixture allocated.
+ * mount serving it, lies within that of the checkout or of a mount inside it, covered mounts included; when `statfs`
+ * reports an overlay, its upper and work directories, as this process resolves its mount options, are held to the
+ * same checks. Limits: a layer this process cannot see is judged only by the deepest visible directory on the path its
+ * option text names, and a view on a filesystem other than an overlay, such as FUSE, NFS, 9p or a stacking one like
+ * eCryptfs, whose writes reach the checkout through backing no mount record places goes undetected, as off Linux.
+ * Without readable mount records, or with checkout fdinfo that is unavailable or names no mount, the place checks are
+ * skipped, and an overlay is refused, as are a temp parent sharing a device with any directory the checkout walk read
+ * and a checkout holding a directory on another device; an alias of a hidden checkout directory on a device no walked
+ * directory has, as under a mount from the checkout root's own device stacked over another mount, still goes
+ * undetected. Off Linux, the identity checks alone establish the backing, so neither a directory hidden beneath a
+ * mount inside the checkout nor a view whose writes land elsewhere is detected. A relative `os.tmpdir()` is refused.
+ * Other errors propagate, except unavailable procfs and an unresolvable layer path, handled as above, and a checkout
+ * directory removed mid-walk, which is skipped. It runs in `beforeAll`, so a refusal is a setup failure: the run fails
+ * and Vitest reports the file's tests as skipped, with no fixture allocated.
  */
 function assertExternalTempBase(): string {
   const base = os.tmpdir();
@@ -422,14 +406,8 @@ function assertExternalTempBase(): string {
       continue;
     }
     const type = filesystemType(next.directory);
-    if (localFilesystems.has(type)) {
-      continue;
-    }
     if (type !== overlayFilesystem) {
-      throw new Error(
-        `${doubt}: ${next.directory} is on a filesystem of type 0x${type.toString(16)}, not one of the local ` +
-          "filesystems whose writes these checks can locate",
-      );
+      continue;
     }
     if (served?.mount.type !== "overlay") {
       throw new Error(
@@ -1375,28 +1353,13 @@ describe.sequential("save failures", () => {
     expect(fs.readdirSync(dir).sort()).toEqual(["elsewhere", "sub", "todos.json"]);
   });
 
-  // POSIX only: Windows has no mode bits. Anyone may replace or remove entries in such a directory, the staged one too.
-  it.skipIf(process.platform === "win32").for<[label: string, mode: number]>([
-    ["777", 0o777],
-    ["703", 0o703],
-  ])("a staging directory of mode %s, writable by others and not sticky, is refused", ([, mode], { task }) => {
-    const { dir } = fixture(task);
-    const shared = path.join(dir, "shared");
-    fs.mkdirSync(shared);
-    fs.chmodSync(shared, mode);
-    const target = path.join(shared, "todos.json");
-    const error = thrown(() => save(target, sampleData, () => "0123456789ab"));
-    expect(error).toBeInstanceOf(Error);
-    expect(error).toMatchObject({
-      message: `temporary file directory ${path.resolve(shared)} is writable by others without the sticky bit`,
-    });
-    expect(fs.readdirSync(shared)).toEqual([]);
-  });
-
-  // A sticky directory lets only an entry's owner replace it; a group-writable one is the user's own group's choice.
+  // POSIX only: Windows has no mode bits. Group- or other-writable and sticky directories stage and rename normally.
   it.skipIf(process.platform === "win32").for<[label: string, mode: number]>([
     ["1777", 0o1777],
     ["775", 0o775],
+    ["777", 0o777],
+    ["703", 0o703],
+    ["2777", 0o2777],
   ])("a staging directory of mode %s saves normally", ([, mode], { task }) => {
     const { dir } = fixture(task);
     const shared = path.join(dir, "shared");
@@ -1408,12 +1371,11 @@ describe.sequential("save failures", () => {
     expect(fs.readdirSync(shared)).toEqual(["todos.json"]);
   });
 
-  // Fails closed: a staging directory whose mode cannot be read is not written, though an open there would succeed.
+  // Fails closed: a staging directory whose identity cannot be read is not written, though an open there would succeed.
   it("a staging directory that cannot be stat'ed is refused with the stat error", ({ task }) => {
     const { dir } = fixture(task);
     const shared = path.join(dir, "shared");
     fs.mkdirSync(shared);
-    fs.chmodSync(shared, 0o777);
     const denied = Object.assign(new Error(`EACCES: permission denied, stat '${shared}'`), {
       code: "EACCES",
       syscall: "stat",

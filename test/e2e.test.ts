@@ -168,26 +168,6 @@ function placeOf(real: string, mounts: readonly Mount[]): Place | undefined {
   return { mount, inner: path.posix.join(mount.root, relative) };
 }
 
-/**
- * Linux statfs types, as the kernel's include/uapi/linux/magic.h or, for JFS and ZFS, their own sources
- * define them, of filesystems that keep their writes in themselves, at the directory's own place: local disk
- * filesystems, tmpfs and ramfs. Any other type, such as FUSE, a network filesystem or a stacking one like
- * eCryptfs, can store writes in a tree no check here places.
- */
-const placedFilesystems = new Set<bigint>([
-  0xef53n, // ext2, ext3 and ext4
-  0x58465342n, // XFS
-  0x9123683en, // Btrfs
-  0xf2f52010n, // F2FS
-  0xca451a4en, // bcachefs
-  0x52654973n, // ReiserFS
-  0x3434n, // NILFS
-  0x3153464an, // JFS
-  0x2fc12fc1n, // ZFS
-  0x01021994n, // tmpfs
-  0x858458f6n, // ramfs
-]);
-
 /** The Linux statfs type of overlay, whose upper and work directories only mount records name. */
 const overlayFilesystem = 0x794c7630n;
 
@@ -205,14 +185,13 @@ function filesystemType(dir: string): bigint {
 // Refused is a directory that:
 // - is, or has an ancestor that is, a checkout directory by device and inode, as through a symlink, a
 //   junction or a visible bind alias (every OS);
-// - is on, or is an overlay with an existing upper or work directory on, a filesystem type outside the
-//   allowed set in placedFilesystems (Linux);
 // - with mount records, lies within its filesystem in the checkout or under a mount inside it, covered mounts
 //   included, or is an overlay whose upper or work directory lands there or cannot be followed (Linux);
 // - without mount records, as where procfs is absent or masked, is on an overlay or shares a device with a
 //   checkout directory the walk reaches (Linux).
-// Not detected: off Linux, a FUSE or network view writing into the checkout; off Linux, an alias of a
-// checkout directory hidden beneath a mount; without mount records, an alias of a hidden checkout directory
+// Not detected: a FUSE, network or stacking filesystem (such as eCryptfs) view writing into the checkout,
+// off Linux and, through backing no mount record places, on Linux too; off Linux, an alias of a checkout
+// directory hidden beneath a mount; without mount records, an alias of a hidden checkout directory
 // on a device no directory the walk reaches has, as in a mount whose mount point another mount covers; an
 // overlay layer naming nothing in this mount namespace, which is judged by its path text alone. An error
 // reading what a check needs propagates.
@@ -243,16 +222,6 @@ function externalTempParent(): string {
     }
   };
   if (process.platform === "linux") {
-    // Throws unless `dir` is on a filesystem type in the allowed set or on an overlay, whose layers only the
-    // mount records place and which is refused below without them; `context` ends the refusal.
-    const requirePlaced = (dir: string, context: string): void => {
-      const type = filesystemType(dir);
-      if (placedFilesystems.has(type) || type === overlayFilesystem) return;
-      throw unconfirmed(
-        `${dir}${context} is on filesystem type 0x${type.toString(16)}, whose writes this check cannot place`,
-      );
-    };
-    requirePlaced(real, "");
     const mounts = linuxMounts();
     const checkoutPlace = mounts === undefined ? undefined : placeOf(checkout, mounts);
     if (mounts === undefined || checkoutPlace === undefined) {
@@ -327,7 +296,6 @@ function externalTempParent(): string {
             if (code === "ENOENT" || code === "ENOTDIR") continue;
             throw e;
           }
-          requirePlaced(layerReal, ` (writes to ${real}${through})`);
           checkIdentity(layerReal, ` (writes to ${real}${through})`);
           const layerAt = placeIn(layerReal);
           const destination = {

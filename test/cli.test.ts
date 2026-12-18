@@ -269,26 +269,18 @@ function visibleRealPath(given: string): string | undefined {
   }
 }
 
-// Linux filesystem types, as statfs reports them, that keep writes on the filesystem itself, where identity and
-// placement can judge them: ext2/3/4, xfs, btrfs, tmpfs, ramfs, zfs, f2fs, bcachefs, jfs, reiserfs and nilfs2, the
-// set the store and e2e suites accept as well. Any other, such as FUSE, NFS, SMB, 9p or Ceph, can write to a backing
-// store that no write-free check can locate. FAT and exFAT are left out too: they number each in-memory inode afresh,
-// so device-and-inode identity cannot judge their directories.
-const selfContained = new Set([
-  0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x858458F6, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x3153464A, 0x52654973,
-  0x3434,
-]);
 const overlayFilesystem = 0x794C7630;
 
 /**
  * Throws a one-line refusal naming the temp directory `base` when a directory its writes reach, from its real path
- * `real` on, lies neither on a filesystem type in `selfContained` nor on an overlay the mount records `mounts`
- * describe, or when such an overlay writes into a directory `inside` places in the checkout: the deepest existing
- * directory on the path its writes take below the overlay's upper directory, or its work directory, each resolved
- * from the text the overlay was mounted with. Each such directory is reached in turn. It writes nothing. An upper or
- * work directory this process cannot see, as one of another mount namespace or one a later mount covers, is judged by
- * the deepest existing directory on the path its text names and not reached further, and a relative one is refused.
- * An error reading a filesystem type or `/proc`, or resolving a directory otherwise, propagates.
+ * `real` on, lies on an overlay while the mount records `mounts` are unavailable, or when an overlay they describe
+ * writes into a directory `inside` places in the checkout: the deepest existing directory on the path its writes take
+ * below the overlay's upper directory, or its work directory, each resolved from the text the overlay was mounted
+ * with. Each such directory is reached in turn; one on any other filesystem type is left to the identity and place
+ * checks of `inside`, whatever backing that filesystem writes to. It writes nothing. An upper or work directory this
+ * process cannot see, as one of another mount namespace or one a later mount covers, is judged by the deepest
+ * existing directory on the path its text names and not reached further, and a relative one is refused. An error
+ * reading a filesystem type or `/proc`, or resolving a directory otherwise, propagates.
  */
 function checkBacking(
   base: string,
@@ -303,15 +295,12 @@ function checkBacking(
   for (let next = reached.pop(); next !== undefined; next = reached.pop()) {
     // Read as a bigint cut to 32 bits: a 32-bit build sign-extends a magic above 0x7FFFFFFF, such as btrfs's.
     const type = Number(BigInt.asUintN(32, fs.statfsSync(next.dir, { bigint: true }).type));
-    if (selfContained.has(type)) continue;
-    if (type !== overlayFilesystem || mounts === undefined) {
-      const why = type === overlayFilesystem
-        ? "an overlay whose layers only the mount records name, and they cannot be read"
-        : "which can store them in a place no write-free check can locate";
+    if (type !== overlayFilesystem) continue;
+    if (mounts === undefined) {
       throw new Error(
         `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes reach ${next.dir}, on ` +
-          `filesystem type 0x${type.toString(16)}, ${why}; set TMPDIR to a directory on a local filesystem outside ` +
-          "the checkout",
+          `filesystem type 0x${type.toString(16)}, an overlay whose layers only the mount records name, and they ` +
+          "cannot be read; set TMPDIR to a directory outside the checkout that is not on an overlay",
       );
     }
     const { mount, inner } = servingMount(next.dir, mounts);
@@ -366,9 +355,11 @@ function checkBacking(
  *   serving it, lies within the checkout's place or that of any mount inside the checkout, covered mounts included;
  *   and overlay backing: a directory an overlay serving it writes into fails placement or identity;
  * - on Linux, the filesystem type of each directory its writes reach: an overlay is followed through the mount
- *   records and refused without them, and any type outside `selfContained` is refused.
+ *   records and refused without them, and any other type gets only the identity and placement checks.
  * Off Linux, where no write-free check learns a view's backing, an alias beyond identity goes undetected, such as a
- * network or FUSE view of the checkout. On Linux without the mount records, as where procfs is absent or masked, its
+ * network or FUSE view of the checkout. The same holds on Linux for a view on a filesystem other than an overlay,
+ * such as FUSE, NFS, 9p or a stacking one like eCryptfs, whose writes reach the checkout through backing no mount
+ * record places. On Linux without the mount records, as where procfs is absent or masked, its
  * mountinfo lists no mount, or the checkout's fdinfo names none, a directory on the device of any directory the
  * checkout walk reached is refused, as a covered checkout directory bound there cannot be ruled out; an alias
  * elsewhere of a filesystem mounted at a checkout path that another mount covers still goes undetected.
@@ -390,7 +381,7 @@ function tempParent(): { dir: string; id: string } {
     throw new Error(
       `cannot confirm temp directory ${base} is outside the checkout ${checkout}: without readable mount records, a ` +
         "directory on a filesystem of the checkout cannot be shown to be outside it; set TMPDIR to a directory on " +
-        "another local filesystem or make /proc/self/mountinfo and /proc/self/fdinfo readable",
+        "another filesystem or make /proc/self/mountinfo and /proc/self/fdinfo readable",
     );
   }
   if (linux) checkBacking(base, real, mounts, inside);
@@ -1125,20 +1116,24 @@ describe("error translation", () => {
     const { file, run } = fixture(task);
     expect(run(["add", "Buy milk"]).code).toBe(0);
     const trailingComma = fs.readFileSync(file, "utf8").replace("\n  ]", ",\n  ]");
-    // V8 quotes the source around the error position, so each seed puts a line break into the parser's message.
-    const seeds: [string, string][] = [
-      ["{\"a\":\n x}", "\\n"],
-      [trailingComma, "\\n"],
-      ["x\rAll 3 tasks OK.", "\\r"],
-      [trailingComma.replace(/\n/g, "\r\n"), "\\r\\n"],
-    ];
+    // Each seed has a line break near its error position, so a parser that quotes the source there puts one into its
+    // message. The parser's wording is V8's, so the expected reason is computed from JSON.parse, not pinned.
+    const seeds = ["{\"a\":\n x}", trailingComma, "x\rAll 3 tasks OK.", trailingComma.replace(/\n/g, "\r\n")];
     const prefix = `Error: cannot read ${diagnosticPath(path.resolve(file))}: `;
-    for (const [seed, shown] of seeds) {
+    for (const seed of seeds) {
+      let parserError: unknown;
+      try {
+        JSON.parse(seed);
+      } catch (e: unknown) {
+        parserError = e;
+      }
+      expect(parserError).toBeInstanceOf(SyntaxError);
+      const reason = parserError instanceof Error ? parserError.message : "";
       fs.writeFileSync(file, seed);
       const before = bytes(file);
       const r = run(["list"]);
       expectErrorLine(r, prefix);
-      expect(r.stderr.slice(prefix.length)).toContain(shown);
+      expect(r).toEqual(failure(prefix + diagnosticPath(reason) + "\n"));
       expect(bytes(file).equals(before)).toBe(true);
     }
   });
