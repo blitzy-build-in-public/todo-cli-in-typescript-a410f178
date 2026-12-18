@@ -69,13 +69,232 @@ function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<CheckoutD
 }
 
 /**
- * Returns the real path of the directory `fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"))` allocates in. Throws
- * when `os.tmpdir()` or that directory is not absolute, when its real path contains CR or LF, when a checkout directory
- * cannot be read, or when either containment check fails:
- * - identity, which writes nothing and runs first: the directory or an ancestor has the device and inode of the
- *   checkout or of a directory in it, as through a symlink or a bind mount;
- * - probe: a directory created there appears inside the checkout, as through an overlay whose writes land there under
- *   a device of its own, which identity cannot see. The probe is removed whatever the outcome.
+ * Reads every checkout directory once, refusing as `checkoutDirectories` does for the temp directory `base`, and
+ * returns a test of whether the directory at a real path, or one of its ancestors, has the device and inode of the
+ * checkout or of a directory in it. An error statting that path or an ancestor propagates.
+ */
+function checkoutContains(base: string): (real: string) => boolean {
+  // Filesystem identity, not path text, decides containment: case rules differ per volume, so folding case would
+  // equate distinct directories on a case-sensitive one, and symlinks, bind mounts or other views could expose the
+  // checkout or any directory inside it under an outside path.
+  const inside = new Set<string>();
+  for (const { id } of checkoutDirectories(base)) inside.add(id);
+  return (real) => {
+    // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
+    for (let ancestor = real; ; ancestor = path.dirname(ancestor)) {
+      if (inside.has(identity(fs.statSync(ancestor, { bigint: true })))) return true;
+      if (path.dirname(ancestor) === ancestor) return false;
+    }
+  };
+}
+
+/**
+ * A Linux mount as `/proc/self/mountinfo` lists it: its id, its filesystem as `major:minor`, the directory of that
+ * filesystem it exposes, where, the filesystem's type, and the filesystem's options, such as an overlay's
+ * `upperdir=<path>`.
+ */
+interface Mount {
+  readonly id: string;
+  readonly device: string;
+  readonly root: string;
+  readonly mountPoint: string;
+  readonly type: string;
+  readonly options: readonly string[];
+}
+
+/**
+ * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN` escapes
+ * (`\040` for a space) decoded in its paths, type and options. A read error, and a mount line without the filesystem
+ * fields, propagate.
+ */
+function linuxMounts(): Mount[] {
+  const decode = (field: string): string =>
+    field.replace(/\\([0-7]{3})/g, (_escape: string, code: string) => String.fromCharCode(parseInt(code, 8)));
+  const mounts: Mount[] = [];
+  for (const line of fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+    // Fields: mount id, parent id, major:minor, root, mount point, mount options, any optional fields, a lone "-",
+    // then filesystem type, source and filesystem options. A "," inside an option is escaped, so a bare one separates.
+    const fields = line.split(" ");
+    const [id, , device, root, mountPoint] = fields;
+    if (id === undefined || device === undefined || root === undefined || mountPoint === undefined) continue;
+    const separator = fields.indexOf("-", 6);
+    const type = separator === -1 ? undefined : fields[separator + 1];
+    const options = separator === -1 ? undefined : fields[separator + 3];
+    if (type === undefined || options === undefined) {
+      throw new Error(`cannot read the filesystem fields of mount ${id} in /proc/self/mountinfo`);
+    }
+    mounts.push({
+      id,
+      device,
+      root: decode(root),
+      mountPoint: decode(mountPoint),
+      type: decode(type),
+      options: options.split(",").map(decode),
+    });
+  }
+  return mounts;
+}
+
+/** True when `inner` equals `ancestor` or lies beneath it on a path-segment boundary; `/` contains every path. */
+const beneath = (inner: string, ancestor: string): boolean =>
+  ancestor === "/" || inner === ancestor || inner.startsWith(`${ancestor}/`);
+
+// Linux's generic O_PATH, which fs.constants does not export; every architecture Node ships Linux builds for (x64,
+// arm64, armv7, ppc64le, s390x, riscv64, loong64) uses it.
+const O_PATH = 0o10000000;
+
+/**
+ * Returns the mount in `mounts` that serves the Linux directory at the real path `real`, read from that mount rather
+ * than inferred from the path text, and the directory's path within the mount's filesystem. Throws when that mount is
+ * not in `mounts` or `real` lies outside its mount point; an error opening `real`, a non-directory included, or
+ * reading `/proc` propagates. Only search permission on the path is needed, so a write-only directory qualifies.
+ */
+function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; inner: string } {
+  // An O_PATH open only names the directory: it needs no read permission, writes nothing, not even an overlay
+  // copy-up, and cannot block on a FIFO, which O_DIRECTORY refuses anyway.
+  const fd = fs.openSync(real, O_PATH | fs.constants.O_DIRECTORY);
+  let fdinfo: string;
+  try {
+    fdinfo = fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  const id = /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+  const mount = mounts.find((m) => m.id === id);
+  if (id === undefined || mount === undefined) {
+    throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
+  }
+  const relative = path.posix.relative(mount.mountPoint, real);
+  if (relative === ".." || relative.startsWith("../") || path.posix.isAbsolute(relative)) {
+    throw new Error(`${real} lies outside its mount point ${mount.mountPoint}`);
+  }
+  return { mount, inner: path.posix.join(mount.root, relative) };
+}
+
+/**
+ * Returns a test of whether the Linux directory at a real path has its place, the filesystem and the path within it
+ * that the mount serving it shows, within the place of the checkout or of any mount inside the checkout, covered
+ * mounts included. A bind alias of a checkout directory whose checkout path another mount covers is seen this way,
+ * though neither identity nor the probe can see it. An error opening a path or reading `/proc` propagates.
+ */
+function checkoutPlaces(mounts: readonly Mount[]): (real: string) => boolean {
+  const own = servingMount(CHECKOUT, mounts);
+  const places = [{ device: own.mount.device, inner: own.inner }];
+  for (const mount of mounts) {
+    if (beneath(mount.mountPoint, CHECKOUT)) places.push({ device: mount.device, inner: mount.root });
+  }
+  return (real) => {
+    const { mount, inner } = servingMount(real, mounts);
+    return places.some((place) => place.device === mount.device && beneath(inner, place.inner));
+  };
+}
+
+/**
+ * Returns the directories an overlay mount writes into, as the text it was mounted with: the values of its
+ * `upperdir=` and `workdir=` options, with overlayfs's own escaping removed, under which a backslash keeps the
+ * character after it. A read-only overlay has neither.
+ */
+function overlayLayers(mount: Mount): { kind: string; given: string }[] {
+  const layers: { kind: string; given: string }[] = [];
+  for (const option of mount.options) {
+    const [, kind, value] = /^(upper|work)dir=([\s\S]*)$/.exec(option) ?? [];
+    if (kind !== undefined && value !== undefined) layers.push({ kind, given: value.replace(/\\([\s\S]?)/g, "$1") });
+  }
+  return layers;
+}
+
+/**
+ * Returns the real path of `given`, or undefined when this process cannot see what it names: `given` is relative, or
+ * resolving it fails with ENOENT or ENOTDIR, as for a path of another mount namespace or one a later mount hides. Any
+ * other error propagates.
+ */
+function visibleRealPath(given: string): string | undefined {
+  if (!path.posix.isAbsolute(given)) return undefined;
+  try {
+    return fs.realpathSync.native(given);
+  } catch (e) {
+    const code = e instanceof Error && "code" in e ? e.code : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw e;
+  }
+}
+
+/**
+ * Throws a one-line refusal naming the temp directory `base` when an overlay serving the Linux directory at its real
+ * path `real` writes into a directory `inside` places in the checkout: the deepest existing directory on the path its
+ * writes take below the overlay's upper directory, or its work directory, each resolved from the text the overlay was
+ * mounted with, and in turn those of any overlay serving such a directory. It writes nothing. An upper or work
+ * directory this process cannot see, as one of another mount namespace or one a later mount covers, is judged by the
+ * deepest existing directory on the path its text names, without following an overlay serving that directory, and a
+ * relative one is refused. An error reading `/proc` or resolving a directory otherwise propagates.
+ */
+function checkOverlayBacking(
+  base: string,
+  real: string,
+  mounts: readonly Mount[],
+  inside: (real: string) => boolean,
+): void {
+  // Each existing directory the temp directory's writes reach, with the path below it they land at. A mount already
+  // followed for the same directory and remainder is skipped, so the walk ends.
+  const reached = [{ dir: real, below: "" }];
+  const followed = new Set<string>();
+  for (let next = reached.pop(); next !== undefined; next = reached.pop()) {
+    const { mount, inner } = servingMount(next.dir, mounts);
+    const key = `${mount.id}\n${next.dir}\n${next.below}`;
+    if (mount.type !== "overlay" || followed.has(key)) continue;
+    followed.add(key);
+    for (const { kind, given } of overlayLayers(mount)) {
+      // A relative layer names a place in the mounting process's working directory, which cannot be found from here.
+      if (!path.posix.isAbsolute(given)) {
+        throw new Error(
+          `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: the overlay ${kind} directory ` +
+            `${given} is not an absolute path`,
+        );
+      }
+      const layer = visibleRealPath(given);
+      // overlayfs writes an entry at its own path below the upper directory, copying up any missing parent there, and
+      // stages each copy-up in the work directory. The deepest existing part of that path is what can be checked. A
+      // layer this process cannot see, as the host-side upper directory of a container's root overlay or one a later
+      // mount covers, is judged by the deepest existing part of the path its given text names.
+      const root = layer ?? given;
+      const target = kind === "upper" ? path.posix.join(root, inner, next.below) : root;
+      let existing = target;
+      let landing = visibleRealPath(existing);
+      while (landing === undefined) {
+        existing = path.posix.dirname(existing);
+        landing = visibleRealPath(existing);
+      }
+      if (inside(landing)) {
+        const where = layer === undefined ? "below" : "in";
+        throw new Error(
+          `temp directory is inside the checkout ${CHECKOUT}: writes to ${base} land ${where} ${landing} through the ` +
+            `overlay ${kind} directory ${given}`,
+        );
+      }
+      // Not followed for a layer this process cannot see: the path the writes take below its deepest existing part is
+      // unknown, so following an overlay serving that part would only lengthen the guessed path, round after round.
+      if (layer !== undefined) reached.push({ dir: landing, below: path.posix.relative(existing, target) });
+    }
+  }
+}
+
+/**
+ * Returns the real path of the directory `fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"))` allocates in, so
+ * fixtures are allocated in and removed from the directory checked here rather than a later reading of `os.tmpdir()`.
+ * Throws when `os.tmpdir()` or that directory is not absolute, when its real path contains CR or LF, when a checkout
+ * directory cannot be read, on Linux when `/proc` cannot be read or names a relative overlay layer, or when a
+ * containment check fails. All but the probe write nothing and run first:
+ * - placement, on Linux: the directory's place, read from the mount serving it, lies within the checkout's place or
+ *   that of any mount inside the checkout, covered mounts included, as through a bind mount of a checkout directory
+ *   whose checkout path another mount covers;
+ * - identity: the directory or an ancestor has the device and inode of the checkout or of a directory in it, as
+ *   through a symlink or a bind mount;
+ * - overlay backing, on Linux: a directory an overlay serving it writes into fails placement or identity, even where
+ *   another mount covers that directory or its layer path;
+ * - probe: a directory created there appears inside the checkout, as through a view whose writes land there under a
+ *   device of its own that the kernel does not report, such as a FUSE or network filesystem; only for such a view,
+ *   and off Linux for any view beyond symlinks and identity, can the probe's one empty directory land in the
+ *   checkout before the refusal. The probe is removed whatever the outcome.
  */
 function tempParent(): string {
   const base = os.tmpdir();
@@ -89,18 +308,13 @@ function tempParent(): string {
         "fixture path, so the one-line diagnostic checks could not tell it from a second line",
     );
   }
-  // Filesystem identity, not path text, decides containment: case rules differ per volume, so folding case would
-  // equate distinct directories on a case-sensitive one, and symlinks, bind mounts or other views could expose the
-  // checkout or any directory inside it under an outside path.
-  const inside = new Set<string>();
-  for (const { id } of checkoutDirectories(base)) inside.add(id);
-  // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
-  for (let ancestor = real; ; ancestor = path.dirname(ancestor)) {
-    if (inside.has(identity(fs.statSync(ancestor, { bigint: true })))) {
-      throw new Error(`temp directory is inside the checkout ${CHECKOUT}: ${base}`);
-    }
-    if (path.dirname(ancestor) === ancestor) break;
-  }
+  const identified = checkoutContains(base);
+  const linux = process.platform === "linux";
+  const mounts = linux ? linuxMounts() : [];
+  const placed = linux ? checkoutPlaces(mounts) : (): boolean => false;
+  const inside = (dir: string): boolean => placed(dir) || identified(dir);
+  if (inside(real)) throw new Error(`temp directory is inside the checkout ${CHECKOUT}: ${base}`);
+  if (linux) checkOverlayBacking(base, real, mounts, inside);
   const probe = fs.mkdtempSync(path.join(real, "todo-probe-"));
   try {
     const name = path.basename(probe);
