@@ -32,13 +32,10 @@ const sampleText = JSON.stringify(sampleData, null, 2) + "\n";
 
 const tempNamePattern = /^\.todo-.*\.tmp$/i;
 
-// The most bytes load reads and save writes; the store does not export it.
-const maxBytes = 16 * 1024 * 1024;
-
-/** An empty list as exactly `size` bytes: the JSON, then spaces, which JSON.parse skips as whitespace. */
-function paddedEmptyList(size: number): Buffer {
+/** `text` as exactly `size` bytes: the text, then spaces, which JSON.parse skips as whitespace. */
+function paddedText(text: string, size: number): Buffer {
   const bytes = Buffer.alloc(size, " ");
-  bytes.write(fileText(1, []));
+  bytes.write(text);
   return bytes;
 }
 
@@ -759,19 +756,14 @@ describe("load", () => {
     expect(error).toMatchObject({ message: `cannot read ${path.resolve("/dev/null")}: not a regular file` });
   });
 
-  it("loads a valid file of exactly the 16 MiB budget", ({ task }) => {
+  it("loads a valid file larger than 16 MiB and leaves its bytes unchanged", ({ task }) => {
     const { file } = fixture(task);
-    fs.writeFileSync(file, paddedEmptyList(maxBytes));
-    expect(load(file)).toEqual({ nextId: 1, tasks: [] });
-  });
-
-  it("refuses a file one byte over the budget and leaves its bytes unchanged", ({ task }) => {
-    const { file } = fixture(task);
-    const bytes = paddedEmptyList(maxBytes + 1);
+    // One byte over 16 MiB: the store sets no size limit, so a valid file of any size loads.
+    const overSixteenMiB = 16 * 1024 * 1024 + 1;
+    const stored = { id: 1, title: "Buy milk", done: false, createdAt: "2026-01-01T00:00:00.000Z" };
+    const bytes = paddedText(fileText(2, [stored]), overSixteenMiB);
     fs.writeFileSync(file, bytes);
-    const error = thrown(() => load(file));
-    expect(error).toBeInstanceOf(Error);
-    expect(error).toMatchObject({ message: `cannot read ${path.resolve(file)}: larger than 16777216 bytes` });
+    expect(load(file)).toEqual({ nextId: 2, tasks: [stored] });
     expect(fs.readFileSync(file).equals(bytes)).toBe(true);
   });
 
@@ -1036,11 +1028,13 @@ describe("save and load", () => {
     expect(load(file)).toEqual(expected);
   });
 
-  it("saves data of exactly the 16 MiB budget and loads it back", ({ task }) => {
+  it("saves data larger than 16 MiB and loads it back", ({ task }) => {
     const { file } = fixture(task);
-    const data = dataOfSize(maxBytes);
+    // One byte over 16 MiB: the store sets no size limit, so data of any size saves.
+    const overSixteenMiB = 16 * 1024 * 1024 + 1;
+    const data = dataOfSize(overSixteenMiB);
     save(file, data);
-    expect(fs.statSync(file).size).toBe(maxBytes);
+    expect(fs.statSync(file).size).toBe(overSixteenMiB);
     expect(load(file)).toEqual(data);
   });
 
@@ -1190,14 +1184,6 @@ describe.sequential("save failures", () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it("data over the budget is refused before anything is created", ({ task }) => {
-    const { dir, file } = fixture(task);
-    const error = thrown(() => save(file, dataOfSize(maxBytes + 1), () => "0123456789ab"));
-    expect(error).toBeInstanceOf(Error);
-    expect(error).toMatchObject({ message: `cannot save ${path.resolve(file)}: larger than 16777216 bytes` });
-    expect(fs.readdirSync(dir)).toEqual([]);
-  });
-
   it("a candidate that names the target is refused", ({ task }) => {
     const { dir } = fixture(task);
     // The third differs only in trailing dots and spaces, which the Check removes from the target's name.
@@ -1288,12 +1274,12 @@ describe.sequential("save failures", () => {
 
   // Linux-gated: the fixture needs a filesystem that stores opaque-byte (non-UTF-8) names. Read lossily, the hop's
   // name would miss the candidate.
-  it.skipIf(process.platform !== "linux")("a dangling chain through a non-UTF-8 link name is refused", ({ task }) => {
-    const { dir, file } = fixture(task);
+  it.skipIf(process.platform !== "linux")("a dangling chain through a non-UTF-8 link name is refused", (ctx) => {
+    const { dir, file } = fixture(ctx.task);
     const hop = Buffer.from([0x62, 0xff, 0x2e, 0x6a]);
     const hopPath = Buffer.concat([Buffer.from(dir + path.sep), hop]);
-    fs.symlinkSync(hop, file);
-    fs.symlinkSync(".todo-0123456789ab.tmp", hopPath);
+    symlinkOrSkip(ctx, hop, file, "file");
+    symlinkOrSkip(ctx, ".todo-0123456789ab.tmp", hopPath, "file");
     const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
@@ -1306,14 +1292,14 @@ describe.sequential("save failures", () => {
   // Linux only, as above. Decoded as UTF-8, the linked name reads as the decoy's, so a save there would miss the store.
   it.skipIf(process.platform !== "linux")(
     "a live link to a non-UTF-8 name is replaced, leaving the linked file and its decoded namesake untouched",
-    ({ task }) => {
-      const { dir, file } = fixture(task);
+    (ctx) => {
+      const { dir, file } = fixture(ctx.task);
       const raw = Buffer.from([0x62, 0xff, 0x2e, 0x6a]);
       const rawPath = Buffer.concat([Buffer.from(dir + path.sep), raw]);
       const decoy = path.join(dir, "b\uFFFD.j");
       fs.writeFileSync(rawPath, fileText(1, []));
       fs.writeFileSync(decoy, "decoy");
-      fs.symlinkSync(raw, file);
+      symlinkOrSkip(ctx, raw, file, "file");
       expect(load(file)).toEqual({ nextId: 1, tasks: [] });
       save(file, sampleData);
       expect(fs.lstatSync(file).isFile()).toBe(true);

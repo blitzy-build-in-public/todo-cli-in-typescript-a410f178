@@ -5,7 +5,6 @@ import * as path from "node:path";
 import type { Task, TodoData } from "./commands.js";
 
 const timestampPattern = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const maxBytes = 16 * 1024 * 1024;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isPositiveInteger = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 const corrupt = (file: string, reason: string): Error => new Error(`cannot read ${path.resolve(file)}: ${reason}`);
@@ -47,15 +46,17 @@ export function resolveStorePath(env: Readonly<Record<string, string | undefined
 /** Loads and validates the task file into a fresh copy holding only the known fields. A missing file in an existing
  * directory loads as an empty list and creates nothing. Throws Node's `fs` error for any other open, read or close
  * failure, a missing directory or a directory at `file` included, and `cannot read <path>: <reason>` for any other
- * non-regular file, more than 16777216 bytes (16 MiB), invalid UTF-8, invalid JSON or a wrong shape. */
+ * non-regular file, invalid UTF-8, invalid JSON or a wrong shape. */
 export function load(file: string): TodoData {
-  const bytes = Buffer.allocUnsafe(maxBytes + 1);
-  let fd = -1, size = 0;
+  const chunks: Buffer[] = [];
+  let fd = -1;
   try {
     // Non-blocking (where defined), so a FIFO opens without waiting for a writer and is refused before any read.
     fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     const kind = fstatSync(fd); if (!kind.isFile() && !kind.isDirectory()) throw corrupt(file, "not a regular file");
-    for (let n = 1; n > 0 && size <= maxBytes; size += n) n = readSync(fd, bytes, size, bytes.length - size, null);
+    for (let n = 1, chunk = Buffer.allocUnsafe(65536); n > 0; chunk = Buffer.allocUnsafe(65536)) {
+      n = readSync(fd, chunk, 0, chunk.length, null); chunks.push(chunk.subarray(0, n));
+    }
   } catch (err: unknown) {
     if (fd >= 0) attempt(() => closeSync(fd));
     const missing = err instanceof Error && "code" in err && err.code === "ENOENT";
@@ -63,10 +64,9 @@ export function load(file: string): TodoData {
     throw err;
   }
   closeSync(fd);
-  if (size > maxBytes) throw corrupt(file, `larger than ${maxBytes} bytes`);
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size)));
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks)));
   } catch (err: unknown) { throw corrupt(file, err instanceof Error ? err.message : String(err)); }
   return validate(file, value);
 }
@@ -74,12 +74,11 @@ export function load(file: string): TodoData {
 /** Saves `data` as two-space-indented JSON and a newline to `.todo-<suffix>.tmp` beside `file`, then renames it over
  * `file`, never written in place; a symlink there is replaced, not followed. `suffix` (default 12 random hex digits)
  * must return `[A-Za-z0-9_-]+`. Before creating anything, throws what `suffix` throws (default random source included),
- * `... larger than 16777216 bytes`, `invalid temporary file suffix` or `temporary file name collides`; else Node's `fs`
- * error, after best-effort removal of any temporary file it made. */
+ * `invalid temporary file suffix` or `temporary file name collides`; else Node's `fs` error, after best-effort removal
+ * of any temporary file it made. */
 export function save(file: string, data: TodoData, suffix: () => string = () => randomBytes(6).toString("hex")): void {
   const tasks = data.tasks.map(({ id, title, done, createdAt }): Task => ({ id, title, done, createdAt }));
-  const text = JSON.stringify({ nextId: data.nextId, tasks }, null, 2) + "\n", size = Buffer.byteLength(text);
-  if (size > maxBytes) throw new Error(`cannot save ${path.resolve(file)}: larger than ${maxBytes} bytes`);
+  const text = JSON.stringify({ nextId: data.nextId, tasks }, null, 2) + "\n";
   const id = suffix();
   if (typeof id !== "string" || !/^[\w-]+$/.test(id)) throw new Error(`invalid temporary file suffix ${String(id)}`);
   // Beside `file`, so the rename stays on one filesystem, avoiding EXDEV, and replaces `file` itself, a link included.
