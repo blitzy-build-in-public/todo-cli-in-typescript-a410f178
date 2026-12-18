@@ -134,7 +134,8 @@ function procText(file: string): string | undefined {
  * (`\040` for a space) decoded in its paths, type and options, or undefined when these mount records are unavailable:
  * `procText` cannot read that file, it lists no mount, as when it is masked with an empty file, or the fdinfo of a
  * descriptor naming the checkout is unavailable to `procText` or names no mount. Empty lines are skipped. A line
- * without a mount's id, device, root and mount point, or without its filesystem fields, throws, and any other error
+ * without a mount's id, device, root and mount point, or without its filesystem fields, throws, naming only its line
+ * number, since mount roots and options can name directories outside this mount namespace; any other error
  * propagates.
  */
 function linuxMounts(): Mount[] | undefined {
@@ -143,20 +144,20 @@ function linuxMounts(): Mount[] | undefined {
   const text = procText("/proc/self/mountinfo");
   if (text === undefined) return undefined;
   const mounts: Mount[] = [];
-  for (const line of text.split("\n")) {
+  for (const [index, line] of text.split("\n").entries()) {
     if (line === "") continue;
     // Fields: mount id, parent id, major:minor, root, mount point, mount options, any optional fields, a lone "-",
     // then filesystem type, source and filesystem options. A "," inside an option is escaped, so a bare one separates.
     const fields = line.split(" ");
     const [id, , device, root, mountPoint] = fields;
     if (id === undefined || device === undefined || root === undefined || mountPoint === undefined) {
-      throw new Error(`cannot parse /proc/self/mountinfo line: ${line}`);
+      throw new Error(`cannot parse line ${index + 1} of /proc/self/mountinfo`);
     }
     const separator = fields.indexOf("-", 6);
     const type = separator === -1 ? undefined : fields[separator + 1];
     const options = separator === -1 ? undefined : fields[separator + 3];
     if (type === undefined || options === undefined) {
-      throw new Error(`cannot read the filesystem fields of mount ${id} in /proc/self/mountinfo`);
+      throw new Error(`cannot parse line ${index + 1} of /proc/self/mountinfo`);
     }
     mounts.push({
       id,
@@ -203,20 +204,20 @@ function mountIdOf(fdinfo: string): string | undefined {
 /**
  * Returns the mount in `mounts` that serves the Linux directory at the real path `real`, read from that mount rather
  * than inferred from the path text, and the directory's path within the mount's filesystem. Throws when the
- * descriptor's fdinfo names no mount, or one not in `mounts`, or `real` lies outside its mount point; an error opening
- * `real`, a non-directory included, or reading `/proc` propagates. Only search permission on the path is needed, so a
- * write-only directory qualifies.
+ * descriptor's fdinfo names no mount, or one not in `mounts`, or `real` lies outside its mount point, naming the
+ * directory only by `label` and never its path or mount; an error opening `real`, a non-directory included, or reading
+ * `/proc` propagates. Only search permission on the path is needed, so a write-only directory qualifies.
  */
-function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; inner: string } {
+function servingMount(real: string, mounts: readonly Mount[], label: string): { mount: Mount; inner: string } {
   const fdinfo = withFdinfo(real, (file) => fs.readFileSync(file, "utf8"));
   const id = mountIdOf(fdinfo);
   const mount = mounts.find((m) => m.id === id);
   if (id === undefined || mount === undefined) {
-    throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
+    throw new Error(`cannot find the mount serving ${label} in /proc/self/mountinfo`);
   }
   const relative = path.posix.relative(mount.mountPoint, real);
   if (relative === ".." || relative.startsWith("../") || path.posix.isAbsolute(relative)) {
-    throw new Error(`${real} lies outside its mount point ${mount.mountPoint}`);
+    throw new Error(`${label} lies outside the mount point of the mount serving it`);
   }
   return { mount, inner: path.posix.join(mount.root, relative) };
 }
@@ -225,16 +226,17 @@ function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; i
  * Returns a test of whether the Linux directory at a real path has its place, the filesystem and the path within it
  * that the mount serving it shows, within the place of the checkout or of any mount inside the checkout, covered
  * mounts included. A bind alias of a checkout directory whose checkout path another mount covers is seen this way,
- * though identity cannot see it. An error opening a path or reading `/proc` propagates.
+ * though identity cannot see it. The test's `label` names the directory in `servingMount`'s errors. An error opening a
+ * path or reading `/proc` propagates.
  */
-function checkoutPlaces(mounts: readonly Mount[]): (real: string) => boolean {
-  const own = servingMount(checkout, mounts);
+function checkoutPlaces(mounts: readonly Mount[]): (real: string, label: string) => boolean {
+  const own = servingMount(checkout, mounts, `the checkout ${checkout}`);
   const places = [{ device: own.mount.device, inner: own.inner }];
   for (const mount of mounts) {
     if (beneath(mount.mountPoint, checkout)) places.push({ device: mount.device, inner: mount.root });
   }
-  return (real) => {
-    const { mount, inner } = servingMount(real, mounts);
+  return (real, label) => {
+    const { mount, inner } = servingMount(real, mounts, label);
     return places.some((place) => place.device === mount.device && beneath(inner, place.inner));
   };
 }
@@ -280,64 +282,101 @@ const overlayFilesystem = 0x794C7630;
  * checks of `inside`, whatever backing that filesystem writes to. It writes nothing. An upper or work directory this
  * process cannot see, as one of another mount namespace or one a later mount covers, is judged by the deepest
  * existing directory on the path its text names and not reached further, and a relative one is refused. An error
- * reading a filesystem type or `/proc`, or resolving a directory otherwise, propagates.
+ * reading the filesystem type of `real` or `/proc` for it propagates; a system error examining an overlay layer, or a
+ * directory reached through one, resolving it included, is reported by its code alone, without the original error. A
+ * refusal names only `base`, the checkout and `real`, and describes each layer by kind, never by a layer path, reached
+ * directory, mount or device, which can name directories outside this mount namespace.
  */
 function checkBacking(
   base: string,
   real: string,
   mounts: readonly Mount[] | undefined,
-  inside: (real: string) => boolean,
+  inside: (real: string, label: string) => boolean,
 ): void {
-  // Each existing directory the temp directory's writes reach, with the path below it they land at. A mount is
-  // followed at most once per mount id, directory and remainder.
-  const reached = [{ dir: real, below: "" }];
+  // Node's message for a failed system call names the path it was given, and an overlay layer path can name a
+  // directory outside this mount namespace, so an error examining a directory the writes reach through the layers
+  // `through` describes is reported by its code alone, still failing closed, and without the original as its cause.
+  // The guard's own refusals carry no code and pass through unchanged.
+  const layerFailure = (e: unknown, through: string): unknown =>
+    e instanceof Error && "code" in e && typeof e.code === "string"
+      ? new Error(
+          `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes${through} reach a ` +
+            `directory that cannot be examined (${e.code})`,
+        )
+      : e;
+  // How servingMount's errors name the directory the writes reach through the layers `through` describes.
+  const reachedBy = (through: string): string =>
+    through === ""
+      ? `temp directory ${base}`
+      : `the deepest existing directory on the path writes to temp directory ${base}${through} take`;
+  // Each existing directory the temp directory's writes reach, with the path below it they land at and the overlay
+  // layers they pass through to get there, by kind only, such as " through an overlay upperdir, then an overlay
+  // workdir"; `via` is empty for `real` itself. A mount is followed at most once per mount id, directory and remainder.
+  const reached = [{ dir: real, below: "", via: "" }];
   const followed = new Set<string>();
   for (let next = reached.pop(); next !== undefined; next = reached.pop()) {
-    // Read as a bigint cut to 32 bits: a 32-bit build sign-extends a magic above 0x7FFFFFFF, such as btrfs's.
-    const type = Number(BigInt.asUintN(32, fs.statfsSync(next.dir, { bigint: true }).type));
-    if (type !== overlayFilesystem) continue;
-    if (mounts === undefined) {
-      throw new Error(
-        `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes reach ${next.dir}, on ` +
-          `filesystem type 0x${type.toString(16)}, an overlay whose layers only the mount records name, and they ` +
-          "cannot be read; set TMPDIR to a directory outside the checkout that is not on an overlay",
-      );
+    const { via } = next;
+    let served: { mount: Mount; inner: string };
+    try {
+      // Read as a bigint cut to 32 bits: a 32-bit build sign-extends a magic above 0x7FFFFFFF, such as btrfs's.
+      const type = Number(BigInt.asUintN(32, fs.statfsSync(next.dir, { bigint: true }).type));
+      if (type !== overlayFilesystem) continue;
+      // Reached only for `real` itself: without mount records nothing is pushed, so `next.dir` is never a layer's.
+      if (mounts === undefined) {
+        throw new Error(
+          `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes reach ${next.dir}, ` +
+            `on filesystem type 0x${type.toString(16)}, an overlay whose layers only the mount records name, and ` +
+            "they cannot be read; set TMPDIR to a directory outside the checkout that is not on an overlay",
+        );
+      }
+      served = servingMount(next.dir, mounts, reachedBy(via));
+    } catch (e: unknown) {
+      // An error examining `real` itself propagates unchanged; one reached through a layer is reported by its code.
+      throw via === "" ? e : layerFailure(e, via);
     }
-    const { mount, inner } = servingMount(next.dir, mounts);
+    const { mount, inner } = served;
     const key = JSON.stringify([mount.id, next.dir, next.below]);
     if (mount.type !== "overlay" || followed.has(key)) continue;
     followed.add(key);
     for (const { kind, given } of overlayLayers(mount)) {
+      const through = `${via}${via === "" ? " through" : ", then"} an overlay ${kind}dir`;
       // A relative layer names a place in the mounting process's working directory, which cannot be found from here.
       if (!path.posix.isAbsolute(given)) {
         throw new Error(
-          `cannot confirm temp directory ${base} is outside the checkout ${checkout}: the overlay ${kind} directory ` +
-            `${given} is not an absolute path`,
+          `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes${via} reach an ` +
+            `overlay ${kind}dir given as a relative path`,
         );
       }
-      const layer = visibleRealPath(given);
-      // overlayfs writes an entry at its own path below the upper directory, copying up any missing parent there, and
-      // stages each copy-up in the work directory. The deepest existing part of that path is what can be checked. A
-      // layer this process cannot see, as the host-side upper directory of a container's root overlay or one a later
-      // mount covers, is judged by the deepest existing part of the path its given text names.
-      const root = layer ?? given;
-      const target = kind === "upper" ? path.posix.join(root, inner, next.below) : root;
-      let existing = target;
-      let landing = visibleRealPath(existing);
-      while (landing === undefined) {
-        existing = path.posix.dirname(existing);
-        landing = visibleRealPath(existing);
+      try {
+        const layer = visibleRealPath(given);
+        // overlayfs writes an entry at its own path below the upper directory, copying up any missing parent there,
+        // and stages each copy-up in the work directory. The deepest existing part of that path is what can be
+        // checked. A layer this process cannot see, as the host-side upper directory of a container's root overlay or
+        // one a later mount covers, is judged by the deepest existing part of the path its given text names.
+        const root = layer ?? given;
+        const target = kind === "upper" ? path.posix.join(root, inner, next.below) : root;
+        let existing = target;
+        let landing = visibleRealPath(existing);
+        while (landing === undefined) {
+          existing = path.posix.dirname(existing);
+          landing = visibleRealPath(existing);
+        }
+        if (inside(landing, reachedBy(through))) {
+          const where =
+            layer === undefined
+              ? `below a checkout directory${through} this process cannot see`
+              : `in the checkout${through}`;
+          throw new Error(`temp directory is inside the checkout ${checkout}: writes to ${base} land ${where}`);
+        }
+        // Not followed for a layer this process cannot see: the path the writes take below its deepest existing part
+        // is unknown, so following an overlay serving that part would only lengthen the guessed path, round after
+        // round.
+        if (layer !== undefined) {
+          reached.push({ dir: landing, below: path.posix.relative(existing, target), via: through });
+        }
+      } catch (e: unknown) {
+        throw layerFailure(e, through);
       }
-      if (inside(landing)) {
-        const where = layer === undefined ? "below" : "in";
-        throw new Error(
-          `temp directory is inside the checkout ${checkout}: writes to ${base} land ${where} ${landing} through the ` +
-            `overlay ${kind} directory ${given}`,
-        );
-      }
-      // Not followed for a layer this process cannot see: the path the writes take below its deepest existing part is
-      // unknown, so following an overlay serving that part would only lengthen the guessed path, round after round.
-      if (layer !== undefined) reached.push({ dir: landing, below: path.posix.relative(existing, target) });
     }
   }
 }
@@ -375,8 +414,11 @@ function tempParent(): { dir: string; id: string } {
   const linux = process.platform === "linux";
   const mounts = linux ? linuxMounts() : undefined;
   const placed = mounts === undefined ? (): boolean => false : checkoutPlaces(mounts);
-  const inside = (dir: string): boolean => placed(dir) || identified(dir);
-  if (inside(real)) throw new Error(`temp directory is inside the checkout ${checkout}: ${base}`);
+  // `label` names `dir` in an error placing it, never its path.
+  const inside = (dir: string, label: string): boolean => placed(dir, label) || identified(dir);
+  if (inside(real, `temp directory ${base}`)) {
+    throw new Error(`temp directory is inside the checkout ${checkout}: ${base}`);
+  }
   if (linux && mounts === undefined && devices.has(held.dev)) {
     throw new Error(
       `cannot confirm temp directory ${base} is outside the checkout ${checkout}: without readable mount records, a ` +
