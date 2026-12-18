@@ -270,12 +270,13 @@ function visibleRealPath(given: string): string | undefined {
 }
 
 // Linux filesystem types, as statfs reports them, that keep writes on the filesystem itself, where identity and
-// placement can judge them: ext2/3/4, xfs, btrfs, tmpfs, ramfs, zfs, f2fs, bcachefs, jfs, reiserfs, nilfs2,
-// vfat/msdos, exfat, ntfs3 and hfsplus. Any other, such as FUSE, NFS, SMB, 9p or Ceph, can write to a backing store
-// that no write-free check can locate.
+// placement can judge them: ext2/3/4, xfs, btrfs, tmpfs, ramfs, zfs, f2fs, bcachefs, jfs, reiserfs and nilfs2, the
+// set the store and e2e suites accept as well. Any other, such as FUSE, NFS, SMB, 9p or Ceph, can write to a backing
+// store that no write-free check can locate. FAT and exFAT are left out too: they number each in-memory inode afresh,
+// so device-and-inode identity cannot judge their directories.
 const selfContained = new Set([
   0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x858458F6, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x3153464A, 0x52654973,
-  0x3434, 0x4D44, 0x2011BAB0, 0x7366746E, 0x482B,
+  0x3434,
 ]);
 const overlayFilesystem = 0x794C7630;
 
