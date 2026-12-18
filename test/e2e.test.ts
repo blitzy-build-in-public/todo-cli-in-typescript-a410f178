@@ -8,23 +8,26 @@ import { fileURLToPath } from "node:url";
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const testTimeoutMs = 30_000;
+const stepTimeoutMs = 10_000;
 
 // Fixtures must never land in the checkout, and a relative base would reach the child, which runs in
 // <root>/work, as a TODO_FILE it resolves against that directory. Filesystem identity, not path text,
-// decides containment, so symlinks, "..", and case rules cannot hide the checkout.
-function assertExternalTempBase(): void {
+// decides containment, so symlinks, "..", and case rules cannot hide the checkout. The verified realpath
+// is returned for allocation and cleanup, so an alias that changes after the check cannot redirect them.
+function externalTempParent(): string {
   const base = os.tmpdir();
-  // The directory mkdtempSync allocates in: path.join collapses ".." before any symlink is followed.
+  // The directory a "todo-test-" prefix names: path.join collapses ".." before any symlink is followed.
   const parent = path.dirname(path.join(base, "todo-test-"));
   if (!path.isAbsolute(parent)) throw new Error(`temporary directory must be absolute: ${base}`);
   const repoId = fs.statSync(repo, { bigint: true });
+  const canonical = fs.realpathSync.native(parent);
   // A realpath holds no symlink or "..", so its lexical ancestors are its real ancestors.
-  for (let dir = fs.realpathSync.native(parent); ; dir = path.dirname(dir)) {
+  for (let dir = canonical; ; dir = path.dirname(dir)) {
     const id = fs.statSync(dir, { bigint: true });
     if (id.dev === repoId.dev && id.ino === repoId.ino) {
       throw new Error(`temporary directory ${base} is inside the repository ${repo}`);
     }
-    if (path.dirname(dir) === dir) return;
+    if (path.dirname(dir) === dir) return canonical;
   }
 }
 
@@ -48,8 +51,7 @@ describe("compiled CLI", () => {
 
   beforeEach(() => {
     root = undefined;
-    assertExternalTempBase();
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"));
+    root = fs.mkdtempSync(path.join(externalTempParent(), "todo-test-"));
     work = path.join(root, "work");
     const dataDir = path.join(root, "data");
     fs.mkdirSync(work);
@@ -63,23 +65,28 @@ describe("compiled CLI", () => {
   });
 
   it("runs add, done, list and remove end to end", () => {
-    // spawnSync blocks the event loop, so the runner's timer cannot fire during the steps: the budget is
-    // checked after each child, and an in-flight child stays bounded by its own timeout.
-    const started = performance.now();
+    // spawnSync blocks the event loop, so Vitest's timer cannot interrupt a step. The test enforces its own
+    // 30 s budget instead: it starts no step once the budget is spent and gives each child at most the
+    // remaining budget, never more than 10 s. SIGKILL cannot be ignored, so an overdue child ends and
+    // spawnSync returns (on Windows Node terminates the process regardless of the signal).
+    const deadline = performance.now() + testTimeoutMs;
     for (const [args, stdout] of steps) {
+      const label = args.join(" ");
+      // Whole milliseconds, at least 1: spawnSync rejects a fractional timeout and reads 0 as none.
+      const remainingMs = Math.floor(deadline - performance.now());
+      expect(remainingMs, `ms left before ${label}`).toBeGreaterThan(0);
       // No shell, so "Buy milk" reaches the CLI as one argument on every OS.
       const result = spawnSync(process.execPath, [cli, ...args], {
         cwd: work,
         env: { ...process.env, TODO_FILE: dataFile },
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: Math.min(stepTimeoutMs, remainingMs),
+        killSignal: "SIGKILL",
       });
-      const label = args.join(" ");
       expect(result.error, label).toBeUndefined();
       expect(result.status, label).toBe(0);
       expect(result.stderr, label).toBe("");
       expect(result.stdout, label).toBe(stdout);
-      expect(performance.now() - started, `elapsed ms after ${label}`).toBeLessThanOrEqual(testTimeoutMs);
     }
     expect(fs.existsSync(dataFile)).toBe(true);
     expect(fs.existsSync(path.join(work, "todos.json"))).toBe(false);
