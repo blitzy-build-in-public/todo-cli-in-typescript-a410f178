@@ -53,17 +53,14 @@ export function main(argv: readonly string[], io: CliIo = processIo()): number {
     const file = resolveStorePath(io.env, io.cwd());
     result = commands[name](load(file), argv.slice(1), now);
     if (result.ok && result.changed) save(file, result.data);
-  } catch (err: unknown) {
-    return fail(io, errorText(err));
-  }
+  } catch (err: unknown) { return fail(io, errorText(err)); }
   if (!result.ok) return fail(io, result.error);
   io.stdout(`${result.output}\n`);
   return 0;
 }
 
-// Both paths are canonicalised: an npm bin link reaches this file through a symlink (on Windows, a shim through a
-// junction), and Node resolves the main module through it while process.argv[1] keeps the link (nodejs/node#57616).
-// A canonicalisation that throws leaves the entry unverified, so nothing dispatches.
+// Both paths are canonicalised: Node resolves the main module through an npm bin link's symlink (on Windows, a junction
+// behind the shim) while process.argv[1] keeps the link (nodejs/node#57616). If either throws, nothing dispatches.
 function isEntry(entry: string): boolean {
   try { return canonicalPath(entry) === canonicalPath(fileURLToPath(import.meta.url)); } catch { return false; }
 }
