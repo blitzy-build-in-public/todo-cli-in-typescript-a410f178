@@ -19,7 +19,7 @@ function frozen(data: TodoData): TodoData {
 }
 
 // Frozen, so no save can alter the oracle that later expectations compare against.
-const DATA: TodoData = frozen({
+const sampleData: TodoData = frozen({
   nextId: 3,
   tasks: [
     { id: 1, title: "Buy milk", done: true, createdAt: "2026-01-01T00:00:00.000Z" },
@@ -27,10 +27,10 @@ const DATA: TodoData = frozen({
   ],
 });
 
-// The bytes a save of DATA must write, captured before any save runs, so no save can alter the expectation.
-const DATA_TEXT = JSON.stringify(DATA, null, 2) + "\n";
+// The bytes a save of sampleData must write, captured before any save runs, so no save can alter the expectation.
+const sampleText = JSON.stringify(sampleData, null, 2) + "\n";
 
-const TEMP_NAME = /^\.todo-.*\.tmp$/i;
+const tempNamePattern = /^\.todo-.*\.tmp$/i;
 
 // The most bytes load reads and save writes; the store does not export it.
 const maxBytes = 16 * 1024 * 1024;
@@ -49,7 +49,7 @@ function dataOfSize(size: number): TodoData {
   return { nextId: 2, tasks: [{ ...task, title: "x".repeat(size - empty) }] };
 }
 
-const CHECKOUT = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
+const checkout = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 
 /**
  * A Linux mount: its id, its filesystem as `major:minor`, the directory of that filesystem it exposes, where, the
@@ -80,15 +80,16 @@ function beneath(inner: string, ancestor: string): boolean {
 }
 
 /**
- * Returns the text of the procfs file `file`, or undefined when procfs is absent or masked, as in a chroot or sandbox
- * without it: the read fails with ENOENT, EACCES or EPERM. Any other error propagates.
+ * Returns the text of the procfs file `file`, or undefined when procfs does not serve it to this process, as in a
+ * chroot or sandbox where procfs is absent or the file, or a directory on its path, is masked: the read fails with
+ * ENOENT, ENOTDIR, EACCES or EPERM. Any other error propagates.
  */
 function readProc(file: string): string | undefined {
   try {
     return fs.readFileSync(file, "utf8");
   } catch (err: unknown) {
     const code = err instanceof Error && "code" in err ? err.code : undefined;
-    if (code === "ENOENT" || code === "EACCES" || code === "EPERM") {
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") {
       return undefined;
     }
     throw err;
@@ -97,8 +98,10 @@ function readProc(file: string): string | undefined {
 
 /**
  * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN` escapes
- * (`\040` for a space) decoded in its paths, type and options, or undefined when `readProc` finds the file
- * unavailable. Any other read error, and a mount line without the filesystem fields, propagate.
+ * (`\040` for a space) decoded in its paths, type and options. Returns undefined when `readProc` finds the file
+ * unavailable or it lists no mount, as when it is masked with an empty file. Empty lines are skipped; any other line
+ * it cannot parse, lacking a mount id, device, root, mount point, the lone "-" separator, filesystem type or filesystem
+ * options, throws. Any other read error propagates.
  */
 function linuxMounts(): Mount[] | undefined {
   const decode = (field: string): string =>
@@ -109,55 +112,64 @@ function linuxMounts(): Mount[] | undefined {
   }
   const mounts: Mount[] = [];
   for (const line of text.split("\n")) {
+    if (line === "") {
+      continue;
+    }
     // Fields: mount id, parent id, major:minor, root, mount point, mount options, any optional fields, a lone "-",
     // then filesystem type, source and filesystem options. A "," inside an option is escaped, so a bare one separates.
     const fields = line.split(" ");
     const [id, , device, root, mountPoint] = fields;
-    if (id !== undefined && device !== undefined && root !== undefined && mountPoint !== undefined) {
-      const separator = fields.indexOf("-", 6);
-      const type = separator === -1 ? undefined : fields[separator + 1];
-      const options = separator === -1 ? undefined : fields[separator + 3];
-      if (type === undefined || options === undefined) {
-        throw new Error(`cannot read the filesystem fields of mount ${id} in /proc/self/mountinfo`);
-      }
-      mounts.push({
-        id,
-        device,
-        root: decode(root),
-        mountPoint: decode(mountPoint),
-        type: decode(type),
-        options: options.split(",").map(decode),
-      });
+    const separator = fields.indexOf("-", 6);
+    const type = separator === -1 ? undefined : fields[separator + 1];
+    const options = separator === -1 ? undefined : fields[separator + 3];
+    if (
+      id === undefined ||
+      device === undefined ||
+      root === undefined ||
+      mountPoint === undefined ||
+      type === undefined ||
+      options === undefined
+    ) {
+      throw new Error(`cannot parse /proc/self/mountinfo line: ${line}`);
     }
+    mounts.push({
+      id,
+      device,
+      root: decode(root),
+      mountPoint: decode(mountPoint),
+      type: decode(type),
+      options: options.split(",").map(decode),
+    });
   }
-  return mounts;
+  return mounts.length === 0 ? undefined : mounts;
 }
 
 // O_PATH as Linux's asm-generic fcntl.h defines it; fs.constants does not export it. placeOf opens with it because
 // such an open needs only search permission and writes nothing, yet the descriptor's fdinfo names the serving mount.
-const O_PATH = 0o10000000;
+const oPath = 0o10000000;
 
 /**
  * Returns the filesystem holding the Linux file or directory at the real path `real`, its path within that
  * filesystem, and the mount that serves the opened path, read from that mount rather than inferred from the path
- * text, or undefined when `readProc` finds the descriptor's fdinfo unavailable. An `O_PATH` open needs no read
- * permission and writes nothing, not even an overlay copy-up. Throws when that mount is not in `mounts` or `real` lies
- * outside its mount point; an open error and any other error reading `/proc` propagate.
+ * text, or undefined when `readProc` finds the descriptor's fdinfo unavailable or that fdinfo names no mount. An
+ * `O_PATH` open needs no read permission and writes nothing, not even an overlay copy-up. Throws when the mount the
+ * fdinfo names is not in `mounts` or `real` lies outside its mount point; an open error and any other error reading
+ * `/proc` propagate.
  */
 function placeOf(real: string, mounts: readonly Mount[]): Served | undefined {
-  const fd = fs.openSync(real, O_PATH);
+  const fd = fs.openSync(real, oPath);
   let fdinfo: string | undefined;
   try {
     fdinfo = readProc(`/proc/self/fdinfo/${fd}`);
   } finally {
     fs.closeSync(fd);
   }
-  if (fdinfo === undefined) {
+  const id = fdinfo === undefined ? undefined : /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+  if (id === undefined) {
     return undefined;
   }
-  const id = /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
   const mount = mounts.find((m) => m.id === id);
-  if (id === undefined || mount === undefined) {
+  if (mount === undefined) {
     throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
   }
   const relative = path.posix.relative(mount.mountPoint, real);
@@ -186,7 +198,7 @@ interface CheckoutDirectory {
  * that cannot complete refuses.
  */
 function* checkoutDirectories(): Generator<CheckoutDirectory, void, undefined> {
-  const pending = [CHECKOUT];
+  const pending = [checkout];
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
     let id: string;
     let entries: fs.Dirent[];
@@ -195,7 +207,7 @@ function* checkoutDirectories(): Generator<CheckoutDirectory, void, undefined> {
       entries = fs.readdirSync(next, { withFileTypes: true });
     } catch (err: unknown) {
       const code = err instanceof Error && "code" in err ? err.code : undefined;
-      if (next !== CHECKOUT && (code === "ENOENT" || code === "ENOTDIR")) {
+      if (next !== checkout && (code === "ENOENT" || code === "ENOTDIR")) {
         continue;
       }
       throw err;
@@ -213,6 +225,8 @@ function* checkoutDirectories(): Generator<CheckoutDirectory, void, undefined> {
 interface CheckoutBounds {
   /** The device and inode of every directory the checkout walk read. */
   identities: Set<string>;
+  /** The device, as the decimal `dev` a bigint `statSync` reports, of every directory the checkout walk read. */
+  devices: Set<string>;
   /** The first directory the walk read on a device other than the checkout root's, or undefined when none is. */
   otherDevice: string | undefined;
   /** On Linux with readable mount records, every mount; otherwise undefined. */
@@ -222,47 +236,53 @@ interface CheckoutBounds {
 }
 
 /**
- * Gathers the checkout's bounds. On Linux, mount records or fdinfo that `readProc` finds unavailable leave `mounts`
- * undefined and `places` empty. An error walking the checkout, and any other error reading `/proc`, propagates.
+ * Gathers the checkout's bounds from one walk: the identity and device of every directory it reads, and the first on
+ * a device other than the checkout root's. On Linux, mount records that `readProc` finds unavailable or that list no
+ * mount, and checkout fdinfo that is unavailable or names no mount, leave `mounts` undefined and `places` empty. An
+ * error walking the checkout, an unparseable mount record, and any other error reading `/proc`, propagate.
  */
 function checkoutBounds(): CheckoutBounds {
   // A mount can expose any checkout directory as its root, so every one counts, not only the checkout root.
   const identities = new Set<string>();
+  // A bind alias keeps its source's device, so without mount records these are the devices an alias can be on.
+  const devices = new Set<string>();
   // An identity begins with its device, so this prefix marks a directory on the checkout root's device.
-  const rootDevice = `${fs.statSync(CHECKOUT, { bigint: true }).dev}:`;
+  const rootDevice = `${fs.statSync(checkout, { bigint: true }).dev}:`;
   let otherDevice: string | undefined;
   for (const { directory, id } of checkoutDirectories()) {
     identities.add(id);
+    devices.add(id.slice(0, id.indexOf(":")));
     if (otherDevice === undefined && !id.startsWith(rootDevice)) {
       otherDevice = directory;
     }
   }
   const mounts = process.platform === "linux" ? linuxMounts() : undefined;
-  const checkout = mounts === undefined ? undefined : placeOf(CHECKOUT, mounts);
-  if (mounts === undefined || checkout === undefined) {
-    return { identities, otherDevice, mounts: undefined, places: [] };
+  const checkoutPlace = mounts === undefined ? undefined : placeOf(checkout, mounts);
+  if (mounts === undefined || checkoutPlace === undefined) {
+    return { identities, devices, otherDevice, mounts: undefined, places: [] };
   }
-  const places: Place[] = [checkout];
+  const places: Place[] = [checkoutPlace];
   for (const mount of mounts) {
-    if (beneath(mount.mountPoint, CHECKOUT)) {
+    if (beneath(mount.mountPoint, checkout)) {
       places.push({ device: mount.device, inner: mount.root });
     }
   }
-  return { identities, otherDevice, mounts, places };
+  return { identities, devices, otherDevice, mounts, places };
 }
 
 /**
  * Applies the non-writing checks to the directory at the real path `real`, which lies inside the checkout when it or
  * an ancestor shares a device and inode with a checkout directory, or, with mount records, when its place lies within
  * one of the checkout's places. Returns that verdict and, with mount records, the directory's place and serving mount.
- * Throws when its fdinfo is unavailable although the checkout's was read; any other error propagates.
+ * Throws when its fdinfo is unavailable or names no mount although the checkout's named one; any other error
+ * propagates.
  */
 function containment(real: string, bounds: CheckoutBounds): { inside: boolean; served: Served | undefined } {
   // A mount can cover the checkout path a bind alias was taken from, hiding it from the walk, so on Linux a place may
   // lie neither within the checkout's place nor within that of any mount inside it, covered or not.
   const served = bounds.mounts === undefined ? undefined : placeOf(real, bounds.mounts);
   if (bounds.mounts !== undefined && served === undefined) {
-    throw new Error(`cannot find the mount serving ${real}: its /proc/self/fdinfo entry is unavailable`);
+    throw new Error(`cannot find the mount serving ${real}: its /proc/self/fdinfo entry is unavailable or names none`);
   }
   if (served !== undefined && bounds.places.some((p) => p.device === served.device && beneath(served.inner, p.inner))) {
     return { inside: true, served };
@@ -314,8 +334,9 @@ function visibleRealPath(given: string): string | undefined {
   }
 }
 
-// statfs(2) f_type magic numbers, from Linux's include/uapi/linux/magic.h and, for zfs, OpenZFS, of local filesystems.
-// Each stores a directory's entries itself, so a write lands on the device the identity and place checks examined.
+// statfs(2) f_type magic numbers, from Linux's include/uapi/linux/magic.h and, for JFS and zfs, their own sources, of
+// filesystems that keep their writes in themselves, at the directory's own place: local disk filesystems, tmpfs and
+// ramfs. A write to one lands on the device the identity and place checks examined.
 const localFilesystems = new Set([
   0xef53, // ext2, ext3, ext4
   0x58465342, // xfs
@@ -324,6 +345,10 @@ const localFilesystems = new Set([
   0xf2f52010, // f2fs
   0x2fc12fc1, // zfs
   0xca451a4e, // bcachefs
+  0x52654973, // ReiserFS
+  0x3434, // NILFS
+  0x3153464a, // JFS
+  0x858458f6, // ramfs
 ]);
 
 // overlayfs's f_type. An overlay's writes land in the upper and work directories its mount record names.
@@ -343,9 +368,11 @@ function filesystemType(directory: string): number {
  * mount serving it, lies within that of the checkout or of a mount inside it, covered mounts included, and when
  * `statfs` reports neither a listed local filesystem nor an overlay; an overlay's upper and work directories, as this
  * process resolves its mount options, are held to the same checks. Limits: a layer this process cannot see is judged
- * only by the deepest visible directory on the path its option text names. Without readable mount records or fdinfo,
- * the place checks are skipped, an overlay is refused, and so is a checkout holding a directory on another device,
- * but a mount on the checkout root's own device that covers a checkout directory goes unseen. Off Linux, the identity
+ * only by the deepest visible directory on the path its option text names. Without readable mount records, or with
+ * checkout fdinfo that is unavailable or names no mount, the place checks are skipped, and an overlay is refused, as
+ * are a temp parent sharing a device with any directory the checkout walk read and a checkout holding a directory on
+ * another device; an alias of a hidden checkout directory on a device no walked directory has, as under a mount from
+ * the checkout root's own device stacked over another mount, still goes undetected. Off Linux, the identity
  * checks alone establish the backing, so neither a directory hidden beneath a mount inside the checkout nor a view
  * whose writes land elsewhere is detected. A relative `os.tmpdir()` is refused. Other errors propagate, except
  * unavailable procfs and an unresolvable layer path, handled as above, and a checkout directory removed mid-walk,
@@ -358,16 +385,28 @@ function assertExternalTempBase(): string {
     throw new Error(`temp base is not an absolute path: ${base}`);
   }
   const real = fs.realpathSync.native(path.dirname(path.join(base, "todo-test-")));
-  const refusal = `temp base ${base} (real path ${real}) is inside the checkout ${CHECKOUT}`;
-  const doubt = `cannot confirm temp base ${base} (real path ${real}) is outside the checkout ${CHECKOUT}`;
+  const refusal = `temp base ${base} (real path ${real}) is inside the checkout ${checkout}`;
+  const doubt = `cannot confirm temp base ${base} (real path ${real}) is outside the checkout ${checkout}`;
   const bounds = checkoutBounds();
-  if (process.platform === "linux" && bounds.mounts === undefined && bounds.otherDevice !== undefined) {
-    // Without mount records, a mount inside the checkout can cover a checkout directory that a bind alias still
-    // exposes, and the walk reads only the covering mount's root, whose device can differ from the checkout root's.
-    throw new Error(
-      `${doubt}: without /proc mount records, the checkout directory ${bounds.otherDevice}, on a device other ` +
-        "than the checkout root's, may be a mount covering a directory another path exposes",
-    );
+  if (process.platform === "linux" && bounds.mounts === undefined) {
+    if (bounds.otherDevice !== undefined) {
+      // Without mount records, a mount inside the checkout can cover a checkout directory that a bind alias still
+      // exposes, and the walk reads only the covering mount's root, whose device can differ from the checkout root's.
+      throw new Error(
+        `${doubt}: without /proc mount records, the checkout directory ${bounds.otherDevice}, on a device other ` +
+          "than the checkout root's, may be a mount covering a directory another path exposes",
+      );
+    }
+    // A bind alias keeps its source's device, and the walk cannot reach a checkout directory hidden beneath a mount,
+    // so without mount records a temp parent on the device of any directory the walk read may be such an alias.
+    const device = String(fs.statSync(real, { bigint: true }).dev);
+    if (bounds.devices.has(device)) {
+      throw new Error(
+        `${doubt}: it shares device ${device} with the checkout, and without readable mount records an alias of a ` +
+          "checkout directory hidden beneath a mount cannot be ruled out; set TMPDIR to a directory on another " +
+          "filesystem",
+      );
+    }
   }
   // Each existing directory the temp base's writes reach, the path below it they land at, and how a refusal names the
   // overlay layer that sends them there, starting with the base itself. A mount already followed for the same landing
@@ -942,28 +981,28 @@ describe.sequential("load failures", () => {
 describe("save and load", () => {
   it("round-trips data through a temporary directory", ({ task }) => {
     const { file } = fixture(task);
-    save(file, DATA);
-    expect(load(file)).toEqual(DATA);
+    save(file, sampleData);
+    expect(load(file)).toEqual(sampleData);
   });
 
   it("leaves no temporary file after a successful save", ({ task }) => {
     const { dir, file } = fixture(task);
-    save(file, DATA);
+    save(file, sampleData);
     expect(fs.readdirSync(dir)).toEqual(["todos.json"]);
   });
 
   it("replaces an existing file with two-space indentation and a trailing newline", ({ task }) => {
     const { dir, file } = fixture(task);
     writeRaw(file, fileText(1, []));
-    save(file, DATA);
-    expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+    save(file, sampleData);
+    expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
     expect(fs.readdirSync(dir)).toEqual(["todos.json"]);
   });
 
   // Windows has no POSIX mode bits, so there is nothing to assert there.
   it.skipIf(process.platform === "win32")("creates the saved file with owner-only permissions", ({ task }) => {
     const { file } = fixture(task);
-    save(file, DATA);
+    save(file, sampleData);
     expect(fs.statSync(file).mode & 0o077).toBe(0);
   });
 
@@ -984,9 +1023,9 @@ describe("save and load", () => {
     const sentinel = path.join(path.dirname(real), ".todo-0123456789ab.tmp");
     fs.writeFileSync(sentinel, "keep");
     expect(load(link)).toEqual({ nextId: 1, tasks: [] });
-    save(link, DATA, () => "0123456789ab");
+    save(link, sampleData, () => "0123456789ab");
     expect(fs.lstatSync(link).isFile()).toBe(true);
-    expect(fs.readFileSync(link, "utf8")).toBe(DATA_TEXT);
+    expect(fs.readFileSync(link, "utf8")).toBe(sampleText);
     expect(fs.readdirSync(path.dirname(link))).toEqual(["todos.json"]);
     expect(fs.readFileSync(real).equals(before)).toBe(true);
     expect(fs.readFileSync(sentinel, "utf8")).toBe("keep");
@@ -997,7 +1036,7 @@ describe("save and load", () => {
     const { link, real, before } = linkedStore(ctx);
     const sentinel = path.join(path.dirname(link), ".todo-0123456789ab.tmp");
     fs.writeFileSync(sentinel, "keep");
-    const error = thrown(() => save(link, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(link, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ code: "EEXIST" });
     expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
@@ -1030,12 +1069,12 @@ describe("save and load", () => {
   it("writes keys as nextId, tasks and id, title, done, createdAt whatever order the caller built", ({ task }) => {
     const { file } = fixture(task);
     const reordered: TodoData = {
-      tasks: DATA.tasks.map(({ id, title, done, createdAt }) => ({ createdAt, done, title, id })),
-      nextId: DATA.nextId,
+      tasks: sampleData.tasks.map(({ id, title, done, createdAt }) => ({ createdAt, done, title, id })),
+      nextId: sampleData.nextId,
     };
-    expect(JSON.stringify(reordered)).not.toBe(JSON.stringify(DATA));
+    expect(JSON.stringify(reordered)).not.toBe(JSON.stringify(sampleData));
     save(file, reordered);
-    expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+    expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
   });
 });
 
@@ -1072,11 +1111,11 @@ describe.sequential("save failures", () => {
     const inner = path.join(target, "inner.txt");
     fs.mkdirSync(target);
     fs.writeFileSync(inner, "inner");
-    const error = thrown(() => save(target, DATA));
+    const error = thrown(() => save(target, sampleData));
     expect(error).toBeInstanceOf(Error);
     // The code differs per OS (EISDIR, EPERM), but the syscall proves the failure came after acquisition.
     expect(error).toMatchObject({ syscall: "rename" });
-    expect(fs.readdirSync(dir).filter((n) => TEMP_NAME.test(n))).toEqual([]);
+    expect(fs.readdirSync(dir).filter((n) => tempNamePattern.test(n))).toEqual([]);
     expect(fs.statSync(target).isDirectory()).toBe(true);
     expect(fs.readFileSync(inner, "utf8")).toBe("inner");
   });
@@ -1086,10 +1125,10 @@ describe.sequential("save failures", () => {
     writeRaw(file, fileText(1, []));
     const tmp = path.join(dir, ".todo-0123456789ab.tmp");
     const spies = spyOnSave();
-    save(file, DATA, () => "0123456789ab");
+    save(file, sampleData, () => "0123456789ab");
     expect(spies.open.mock.calls).toEqual([[tmp, "wx", 0o600]]);
     const fd = descriptor(spies);
-    expect(spies.write.mock.calls).toEqual([[fd, DATA_TEXT]]);
+    expect(spies.write.mock.calls).toEqual([[fd, sampleText]]);
     expect(spies.sync.mock.calls).toEqual([[fd]]);
     expect(spies.close.mock.calls).toEqual([[fd]]);
     expect(spies.rename.mock.calls).toEqual([[tmp, file]]);
@@ -1097,7 +1136,7 @@ describe.sequential("save failures", () => {
     const steps = [spies.open, spies.write, spies.sync, spies.close, spies.rename];
     const order = steps.flatMap((spy) => spy.mock.invocationCallOrder);
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+    expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
     expect(fs.readdirSync(dir)).toEqual(["todos.json"]);
   });
 
@@ -1125,7 +1164,7 @@ describe.sequential("save failures", () => {
           throw primary;
         });
       }
-      expect(thrown(() => save(file, DATA, () => "0123456789ab"))).toBe(primary);
+      expect(thrown(() => save(file, sampleData, () => "0123456789ab"))).toBe(primary);
       expect(fs.readFileSync(file).equals(before)).toBe(true);
       expect(fs.readdirSync(dir)).toEqual(["todos.json"]);
       expect(spies.close.mock.calls).toEqual([[descriptor(spies)]]);
@@ -1153,7 +1192,7 @@ describe.sequential("save failures", () => {
     spies.unlink.mockImplementationOnce(() => {
       throw new Error("injected unlink failure");
     });
-    expect(thrown(() => save(file, DATA, () => "0123456789ab"))).toBe(primary);
+    expect(thrown(() => save(file, sampleData, () => "0123456789ab"))).toBe(primary);
     expect(fs.readFileSync(file).equals(before)).toBe(true);
     expect(spies.close.mock.calls).toEqual([[descriptor(spies)]]);
     expect(spies.unlink.mock.calls).toEqual([[tmp]]);
@@ -1166,7 +1205,7 @@ describe.sequential("save failures", () => {
     const { dir, file } = fixture(task);
     const candidate = path.join(dir, ".todo-0123456789ab.tmp");
     fs.writeFileSync(candidate, "keep");
-    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ code: "EEXIST" });
     expect(fs.readFileSync(candidate, "utf8")).toBe("keep");
@@ -1186,7 +1225,7 @@ describe.sequential("save failures", () => {
     // The third differs only in trailing dots and spaces, which the Check removes from the target's name.
     for (const name of [".todo-0123456789ab.tmp", ".TODO-0123456789AB.TMP", ".todo-0123456789ab.tmp. ."]) {
       const target = path.join(dir, name);
-      const error = thrown(() => save(target, DATA, () => "0123456789ab"));
+      const error = thrown(() => save(target, sampleData, () => "0123456789ab"));
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(target)}` });
       expect(fs.readdirSync(dir)).toEqual([]);
@@ -1200,7 +1239,7 @@ describe.sequential("save failures", () => {
   )("a candidate spelled with the HFS Plus ignorable U+%s is refused", ([, ch], { task }) => {
     const { dir } = fixture(task);
     const target = path.join(dir, `.todo-${ch}0123456789ab${ch}.tmp`);
-    const error = thrown(() => save(target, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(target, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(target)}` });
     expect(fs.readdirSync(dir)).toEqual([]);
@@ -1211,7 +1250,7 @@ describe.sequential("save failures", () => {
     const { dir, file } = fixture(ctx.task);
     const spelled = ".todo-0123456789ab\u200C.tmp";
     symlinkOrSkip(ctx, spelled, file, "file");
-    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
     expect(fs.readlinkSync(file)).toBe(spelled);
@@ -1229,7 +1268,7 @@ describe.sequential("save failures", () => {
     const stat = vi.spyOn(fs, "statSync");
     stat.mockImplementation(((p: fs.PathLike, options?: fs.StatSyncOptions) =>
       realStat(String(p) === alias ? dir : p, options)) as typeof fs.statSync);
-    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
     expect(stat.mock.calls.some(([p]) => String(p) === alias)).toBe(true);
@@ -1246,7 +1285,7 @@ describe.sequential("save failures", () => {
   ])("a dangling link ending at the candidate is refused: %s", ([, links, end], ctx) => {
     const { dir, file } = fixture(ctx.task);
     links.forEach((name, i) => symlinkOrSkip(ctx, links[i + 1] ?? end, path.join(dir, name), "file"));
-    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
     expect(fs.readlinkSync(file)).toBe(links[1] ?? end);
@@ -1261,7 +1300,7 @@ describe.sequential("save failures", () => {
     fs.writeFileSync(real, fileText(1, []));
     const before = fs.readFileSync(real);
     symlinkOrSkip(ctx, "real.json", link);
-    const error = thrown(() => save(link, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(link, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(link)}` });
     expect(fs.readlinkSync(link)).toBe("real.json");
@@ -1277,7 +1316,7 @@ describe.sequential("save failures", () => {
     const hopPath = Buffer.concat([Buffer.from(dir + path.sep), hop]);
     fs.symlinkSync(hop, file);
     fs.symlinkSync(".todo-0123456789ab.tmp", hopPath);
-    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(file, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
     expect(fs.readlinkSync(file, "buffer").equals(hop)).toBe(true);
@@ -1298,9 +1337,9 @@ describe.sequential("save failures", () => {
       fs.writeFileSync(decoy, "decoy");
       fs.symlinkSync(raw, file);
       expect(load(file)).toEqual({ nextId: 1, tasks: [] });
-      save(file, DATA);
+      save(file, sampleData);
       expect(fs.lstatSync(file).isFile()).toBe(true);
-      expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+      expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
       expect(fs.readFileSync(rawPath, "utf8")).toBe(fileText(1, []));
       expect(fs.readFileSync(decoy, "utf8")).toBe("decoy");
       const names = fs.readdirSync(dir, { encoding: "buffer" }).map((n) => n.toString("hex"));
@@ -1314,9 +1353,9 @@ describe.sequential("save failures", () => {
     const { dir, file } = fixture(ctx.task);
     fs.mkdirSync(path.join(dir, "sub"));
     symlinkOrSkip(ctx, path.join("sub", ".todo-0123456789ab.tmp"), file, "file");
-    save(file, DATA, () => "0123456789ab");
+    save(file, sampleData, () => "0123456789ab");
     expect(fs.lstatSync(file).isFile()).toBe(true);
-    expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+    expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
     expect(fs.readdirSync(path.join(dir, "sub"))).toEqual([]);
     expect(fs.readdirSync(dir).sort()).toEqual(["sub", "todos.json"]);
   });
@@ -1328,9 +1367,9 @@ describe.sequential("save failures", () => {
     fs.mkdirSync(path.join(dir, "elsewhere", "deep"), { recursive: true });
     symlinkOrSkip(ctx, path.join("elsewhere", "deep"), path.join(dir, "sub"), "dir");
     symlinkOrSkip(ctx, "sub/../.todo-0123456789ab.tmp", file, "file");
-    save(file, DATA, () => "0123456789ab");
+    save(file, sampleData, () => "0123456789ab");
     expect(fs.lstatSync(file).isFile()).toBe(true);
-    expect(fs.readFileSync(file, "utf8")).toBe(DATA_TEXT);
+    expect(fs.readFileSync(file, "utf8")).toBe(sampleText);
     expect(fs.readdirSync(path.join(dir, "elsewhere"))).toEqual(["deep"]);
     expect(fs.readdirSync(path.join(dir, "elsewhere", "deep"))).toEqual([]);
     expect(fs.readdirSync(dir).sort()).toEqual(["elsewhere", "sub", "todos.json"]);
@@ -1346,7 +1385,7 @@ describe.sequential("save failures", () => {
     fs.mkdirSync(shared);
     fs.chmodSync(shared, mode);
     const target = path.join(shared, "todos.json");
-    const error = thrown(() => save(target, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(target, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({
       message: `temporary file directory ${path.resolve(shared)} is writable by others without the sticky bit`,
@@ -1364,8 +1403,8 @@ describe.sequential("save failures", () => {
     fs.mkdirSync(shared);
     fs.chmodSync(shared, mode);
     const target = path.join(shared, "todos.json");
-    save(target, DATA, () => "0123456789ab");
-    expect(load(target)).toEqual(DATA);
+    save(target, sampleData, () => "0123456789ab");
+    expect(load(target)).toEqual(sampleData);
     expect(fs.readdirSync(shared)).toEqual(["todos.json"]);
   });
 
@@ -1386,7 +1425,7 @@ describe.sequential("save failures", () => {
       }
       return realStat(p, options);
     }) as typeof fs.statSync);
-    expect(thrown(() => save(path.join(shared, "todos.json"), DATA, () => "0123456789ab"))).toBe(denied);
+    expect(thrown(() => save(path.join(shared, "todos.json"), sampleData, () => "0123456789ab"))).toBe(denied);
     expect(fs.readdirSync(shared)).toEqual([]);
   });
 
@@ -1396,7 +1435,7 @@ describe.sequential("save failures", () => {
       const { dir } = fixture(task);
       const nested = path.join(dir, "sub", "todos.json");
       fs.mkdirSync(path.dirname(nested));
-      const error = thrown(() => save(nested, DATA, () => id as string));
+      const error = thrown(() => save(nested, sampleData, () => id as string));
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ message: `invalid temporary file suffix ${String(id)}` });
       expect(fs.readdirSync(dir)).toEqual(["sub"]);
@@ -1416,7 +1455,7 @@ describe.sequential("save failures", () => {
   ])("a Windows alias of the candidate is refused: %s", (name, { task }) => {
     const { dir } = fixture(task);
     const target = path.join(dir, name);
-    const error = thrown(() => save(target, DATA, () => "0123456789ab"));
+    const error = thrown(() => save(target, sampleData, () => "0123456789ab"));
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(target)}` });
     expect(fs.readdirSync(dir)).toEqual([]);
@@ -1428,8 +1467,8 @@ describe.sequential("save failures", () => {
     (name, { task }) => {
       const { dir } = fixture(task);
       const target = path.join(dir, name);
-      save(target, DATA, () => "0123456789ab");
-      expect(load(target)).toEqual(DATA);
+      save(target, sampleData, () => "0123456789ab");
+      expect(load(target)).toEqual(sampleData);
       expect(fs.readdirSync(dir)).toEqual([name]);
     },
   );
@@ -1441,8 +1480,8 @@ describe.sequential("save failures", () => {
       const { dir } = fixture(task);
       const target = path.join(dir, name);
       fs.writeFileSync(target, fileText(1, []));
-      save(target, DATA, () => "0123456789ab");
-      expect(load(target)).toEqual(DATA);
+      save(target, sampleData, () => "0123456789ab");
+      expect(load(target)).toEqual(sampleData);
       expect(fs.readdirSync(dir)).toEqual([name]);
     },
   );
@@ -1452,8 +1491,8 @@ describe.sequential("save failures", () => {
     (name, { task }) => {
       const { dir } = fixture(task);
       const target = path.join(dir, name);
-      save(target, DATA, () => "0123456789ab");
-      expect(load(target)).toEqual(DATA);
+      save(target, sampleData, () => "0123456789ab");
+      expect(load(target)).toEqual(sampleData);
       expect(fs.readdirSync(dir)).toEqual([name]);
     },
   );
@@ -1463,8 +1502,8 @@ describe.sequential("save failures", () => {
     const { dir } = fixture(task);
     const target = path.join(dir, "report~1.tmp");
     fs.writeFileSync(target, fileText(1, []));
-    save(target, DATA, () => "0123456789ab");
-    expect(load(target)).toEqual(DATA);
+    save(target, sampleData, () => "0123456789ab");
+    expect(load(target)).toEqual(sampleData);
     expect(fs.readdirSync(dir)).toEqual(["report~1.tmp"]);
   });
 });

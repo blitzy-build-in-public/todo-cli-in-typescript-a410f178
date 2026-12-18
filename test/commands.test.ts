@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { commands, type CommandResult, type Task, type TodoData } from "../src/commands.js";
 
-const NOW = "2026-12-16T21:31:00.000Z";
+const now = "2026-12-16T21:31:00.000Z";
 
-const INVALID_IDS: readonly (readonly [label: string, args: readonly string[]])[] = [
+const invalidIds: readonly (readonly [label: string, args: readonly string[]])[] = [
   ["no id", []],
   ["abc", ["abc"]],
   ["1.5", ["1.5"]],
@@ -19,7 +19,7 @@ const INVALID_IDS: readonly (readonly [label: string, args: readonly string[]])[
 ];
 
 /** Ids that pass the id rule but name no task in the fixture, including the largest safe integer. */
-const UNKNOWN_IDS = ["99", "9007199254740991"];
+const unknownIds = ["99", "9007199254740991"];
 
 function task(id: number, title: string, done: boolean, createdAt = "2026-01-01T00:00:00.000Z"): Task {
   return { id, title, done, createdAt };
@@ -47,21 +47,21 @@ function success(result: CommandResult): Extract<CommandResult, { ok: true }> {
 
 describe("add", () => {
   it("joins arguments with single spaces and trims the title", () => {
-    const joined = success(commands.add(fixture(), ["  Buy", "milk  "], NOW));
+    const joined = success(commands.add(fixture(), ["  Buy", "milk  "], now));
     expect(joined.data.tasks.at(-1)?.title).toBe("Buy milk");
     expect(joined.output).toBe("Added task 3: Buy milk");
 
-    const kept = success(commands.add(fixture(), ["Buy  milk"], NOW));
+    const kept = success(commands.add(fixture(), ["Buy  milk"], now));
     expect(kept.data.tasks.at(-1)?.title).toBe("Buy  milk");
     expect(kept.output).toBe("Added task 3: Buy  milk");
   });
 
   it("assigns nextId as the id, appends an undone task stamped with now and increments nextId", () => {
-    expect(commands.add(fixture(), ["Water plants"], NOW)).toEqual({
+    expect(commands.add(fixture(), ["Water plants"], now)).toEqual({
       ok: true,
       data: {
         nextId: 4,
-        tasks: [task(1, "Buy milk", true), task(2, "Call Sam", false), task(3, "Water plants", false, NOW)],
+        tasks: [task(1, "Buy milk", true), task(2, "Call Sam", false), task(3, "Water plants", false, now)],
       },
       changed: true,
       output: "Added task 3: Water plants",
@@ -69,8 +69,8 @@ describe("add", () => {
   });
 
   it("never reuses the id of a removed highest-id task", () => {
-    const removed = success(commands.remove(fixture(), ["2"], NOW));
-    const added = success(commands.add(frozen(removed.data), ["Again"], NOW));
+    const removed = success(commands.remove(fixture(), ["2"], now));
+    const added = success(commands.add(frozen(removed.data), ["Again"], now));
     expect(added.output).toBe("Added task 3: Again");
     expect(added.data.tasks.map((t) => t.id)).toEqual([1, 3]);
     expect(added.data.nextId).toBe(4);
@@ -81,19 +81,19 @@ describe("add", () => {
     ["spaces only", ["   "]],
     ["empty and space", ["", " "]],
   ])("rejects an empty or whitespace-only title: %s", (_label, args) => {
-    expect(commands.add(fixture(), args, NOW)).toEqual({ ok: false, error: "title is required" });
+    expect(commands.add(fixture(), args, now)).toEqual({ ok: false, error: "title is required" });
   });
 
   it("allocates the last safe id and then reports exhaustion", () => {
-    const last = success(commands.add(frozen({ nextId: 9007199254740990, tasks: [] }), ["Last"], NOW));
+    const last = success(commands.add(frozen({ nextId: 9007199254740990, tasks: [] }), ["Last"], now));
     expect(last).toEqual({
       ok: true,
-      data: { nextId: 9007199254740991, tasks: [task(9007199254740990, "Last", false, NOW)] },
+      data: { nextId: 9007199254740991, tasks: [task(9007199254740990, "Last", false, now)] },
       changed: true,
       output: "Added task 9007199254740990: Last",
     });
 
-    expect(commands.add(frozen(last.data), ["One more"], NOW)).toEqual({
+    expect(commands.add(frozen(last.data), ["One more"], now)).toEqual({
       ok: false,
       error: "no more task ids available",
     });
@@ -101,7 +101,7 @@ describe("add", () => {
 
   it("checks the title before exhaustion", () => {
     const data = frozen({ nextId: Number.MAX_SAFE_INTEGER, tasks: [] });
-    expect(commands.add(data, ["  "], NOW)).toEqual({ ok: false, error: "title is required" });
+    expect(commands.add(data, ["  "], now)).toEqual({ ok: false, error: "title is required" });
   });
 });
 
@@ -112,7 +112,7 @@ describe("list", () => {
       tasks: [task(10, "Buy milk", false), task(2, "Water plants", false), task(3, "Call Sam", true)],
     };
     const data = frozen(structuredClone(expected));
-    expect(commands.list(data, [], NOW)).toEqual({
+    expect(commands.list(data, [], now)).toEqual({
       ok: true,
       data: expected,
       changed: false,
@@ -123,7 +123,7 @@ describe("list", () => {
 
   it("prints No tasks. when there are none", () => {
     const data = frozen({ nextId: 4, tasks: [] });
-    expect(commands.list(data, [], NOW)).toEqual({
+    expect(commands.list(data, [], now)).toEqual({
       ok: true,
       data: { nextId: 4, tasks: [] },
       changed: false,
@@ -135,7 +135,7 @@ describe("list", () => {
     const titles = ["Buy\r\nmilk\r\nnow", "a\rb\rc", "c\nd\ne", "x\n\ny", "Call  Sam", "Pay\tbills"];
     const expected: TodoData = { nextId: 7, tasks: titles.map((title, i) => task(i + 1, title, false)) };
     const data = frozen(structuredClone(expected));
-    expect(commands.list(data, [], NOW)).toEqual({
+    expect(commands.list(data, [], now)).toEqual({
       ok: true,
       data: expected,
       changed: false,
@@ -146,7 +146,7 @@ describe("list", () => {
 
   it("ignores extra arguments and never changes data", () => {
     const data = fixture();
-    const result = success(commands.list(data, ["extra"], NOW));
+    const result = success(commands.list(data, ["extra"], now));
     expect(result.changed).toBe(false);
     expect(result.data).toEqual(data);
     expect(result.output).toBe("[x] 1 Buy milk\n[ ] 2 Call Sam");
@@ -159,7 +159,7 @@ describe("done", () => {
       nextId: 9,
       tasks: [task(7, "Water plants", false), task(3, "Call Sam", false), task(5, "Buy milk", true)],
     });
-    const result = success(commands.done(data, ["3"], NOW));
+    const result = success(commands.done(data, ["3"], now));
     expect(result).toEqual({
       ok: true,
       data: {
@@ -174,21 +174,21 @@ describe("done", () => {
 
   it("reports an already done task without changing it", () => {
     const data = fixture();
-    const result = success(commands.done(data, ["1"], NOW));
+    const result = success(commands.done(data, ["1"], now));
     expect(result.output).toBe("Task 1 is already done");
     expect(result.changed).toBe(false);
     expect(result.data).toEqual(data);
   });
 
-  it.each(INVALID_IDS)("rejects an invalid id: %s", (_label, args) => {
-    expect(commands.done(fixture(), Object.freeze([...args]), NOW)).toEqual({
+  it.each(invalidIds)("rejects an invalid id: %s", (_label, args) => {
+    expect(commands.done(fixture(), Object.freeze([...args]), now)).toEqual({
       ok: false,
       error: "id must be a positive integer",
     });
   });
 
-  it.each(UNKNOWN_IDS)("rejects an unknown id: %s", (id) => {
-    expect(commands.done(fixture(), [id], NOW)).toEqual({ ok: false, error: `no task with id ${id}` });
+  it.each(unknownIds)("rejects an unknown id: %s", (id) => {
+    expect(commands.done(fixture(), [id], now)).toEqual({ ok: false, error: `no task with id ${id}` });
   });
 });
 
@@ -198,7 +198,7 @@ describe("remove", () => {
       nextId: 9,
       tasks: [task(7, "Water plants", false), task(3, "Call Sam", false), task(5, "Buy milk", true)],
     });
-    const result = success(commands.remove(data, ["3"], NOW));
+    const result = success(commands.remove(data, ["3"], now));
     expect(result).toEqual({
       ok: true,
       data: { nextId: 9, tasks: [task(7, "Water plants", false), task(5, "Buy milk", true)] },
@@ -207,15 +207,15 @@ describe("remove", () => {
     });
   });
 
-  it.each(INVALID_IDS)("rejects an invalid id: %s", (_label, args) => {
-    expect(commands.remove(fixture(), Object.freeze([...args]), NOW)).toEqual({
+  it.each(invalidIds)("rejects an invalid id: %s", (_label, args) => {
+    expect(commands.remove(fixture(), Object.freeze([...args]), now)).toEqual({
       ok: false,
       error: "id must be a positive integer",
     });
   });
 
-  it.each(UNKNOWN_IDS)("rejects an unknown id: %s", (id) => {
-    expect(commands.remove(fixture(), [id], NOW)).toEqual({ ok: false, error: `no task with id ${id}` });
+  it.each(unknownIds)("rejects an unknown id: %s", (id) => {
+    expect(commands.remove(fixture(), [id], now)).toEqual({ ok: false, error: `no task with id ${id}` });
   });
 });
 
@@ -233,7 +233,7 @@ describe("commands table", () => {
   ])("%s never mutates its input", (name, args) => {
     const data = fixtureData();
     const snapshot = structuredClone(data);
-    success(commands[name](frozen(data), Object.freeze([...args]), NOW));
+    success(commands[name](frozen(data), Object.freeze([...args]), now));
     expect(data).toEqual(snapshot);
   });
 });

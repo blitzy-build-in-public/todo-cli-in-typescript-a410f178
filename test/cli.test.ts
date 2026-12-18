@@ -9,10 +9,10 @@ import { load } from "../src/store.js";
 
 // Compact, with no trailing newline: a save writes two-space indentation and a newline, so any rewrite changes
 // these bytes.
-const SEED =
+const defaultSeed =
   "{\"nextId\":3,\"tasks\":[{\"id\":1,\"title\":\"Buy milk\",\"done\":true,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}," +
   "{\"id\":2,\"title\":\"Call Sam\",\"done\":false,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}]}";
-const NOW = "2026-01-01T00:00:00.000Z";
+const now = "2026-01-01T00:00:00.000Z";
 
 interface Result { code: number; stdout: string; stderr: string }
 
@@ -35,7 +35,7 @@ interface Fixture {
   dispose(): void;
 }
 
-const CHECKOUT = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
+const checkout = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 
 /** The device and inode of `s`, which name one directory whatever path reaches it. */
 const identity = (s: fs.BigIntStats): string => `${s.dev}:${s.ino}`;
@@ -46,7 +46,7 @@ const identity = (s: fs.BigIntStats): string => `${s.dev}:${s.ino}`;
  * refusal naming the temp directory `base` when a directory cannot be read for lack of permission, and rethrows any
  * other error.
  */
-function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<fs.BigIntStats, void, undefined> {
+function* checkoutDirectories(base: string, dir = checkout): Generator<fs.BigIntStats, void, undefined> {
   let stats: fs.BigIntStats;
   let entries: fs.Dirent[];
   try {
@@ -57,7 +57,7 @@ function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<fs.BigInt
     // A descendant whose path vanished mid-walk, as when a build elsewhere deletes it, is skipped. That shows only the
     // path is gone, not the directory behind it; on Linux, the mount checks consider separately the mount locations
     // the walk cannot see.
-    if (dir !== CHECKOUT && (code === "ENOENT" || code === "ENOTDIR")) return;
+    if (dir !== checkout && (code === "ENOENT" || code === "ENOTDIR")) return;
     // Confinement cannot be proven for a subtree the test user cannot read, so the check fails closed.
     if (code === "EACCES" || code === "EPERM") {
       throw new Error(
@@ -115,15 +115,16 @@ interface Mount {
 }
 
 /**
- * Returns the text of the procfs file `file`, or undefined when reading it fails with ENOENT, EACCES or EPERM, as
- * where procfs is not mounted or masks the file. Any other error propagates.
+ * Returns the text of the procfs file `file`, or undefined when reading it fails with ENOENT, ENOTDIR, EACCES or
+ * EPERM, as where procfs is not mounted or masks the file or a directory on its path, such as `/proc/self/fdinfo`
+ * masked with a regular file. Any other error propagates.
  */
 function procText(file: string): string | undefined {
   try {
     return fs.readFileSync(file, "utf8");
   } catch (e) {
     const code = e instanceof Error && "code" in e ? e.code : undefined;
-    if (code === "ENOENT" || code === "EACCES" || code === "EPERM") return undefined;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return undefined;
     throw e;
   }
 }
@@ -131,23 +132,26 @@ function procText(file: string): string | undefined {
 /**
  * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN` escapes
  * (`\040` for a space) decoded in its paths, type and options, or undefined when these mount records are unavailable:
- * `procText` cannot read that file or the fdinfo of a descriptor naming the checkout. Any other error, and a mount
- * line without the filesystem fields, propagate.
+ * `procText` cannot read that file, it lists no mount, as when it is masked with an empty file, or the fdinfo of a
+ * descriptor naming the checkout is unavailable to `procText` or names no mount. Empty lines are skipped. A line
+ * without a mount's id, device, root and mount point, or without its filesystem fields, throws, and any other error
+ * propagates.
  */
 function linuxMounts(): Mount[] | undefined {
   const decode = (field: string): string =>
     field.replace(/\\([0-7]{3})/g, (_escape: string, code: string) => String.fromCharCode(parseInt(code, 8)));
   const text = procText("/proc/self/mountinfo");
-  // servingMount reads a descriptor's fdinfo too; the checkout's decides availability here, once, so a later failure
-  // to read one propagates.
-  if (text === undefined || withFdinfo(CHECKOUT, procText) === undefined) return undefined;
+  if (text === undefined) return undefined;
   const mounts: Mount[] = [];
   for (const line of text.split("\n")) {
+    if (line === "") continue;
     // Fields: mount id, parent id, major:minor, root, mount point, mount options, any optional fields, a lone "-",
     // then filesystem type, source and filesystem options. A "," inside an option is escaped, so a bare one separates.
     const fields = line.split(" ");
     const [id, , device, root, mountPoint] = fields;
-    if (id === undefined || device === undefined || root === undefined || mountPoint === undefined) continue;
+    if (id === undefined || device === undefined || root === undefined || mountPoint === undefined) {
+      throw new Error(`cannot parse /proc/self/mountinfo line: ${line}`);
+    }
     const separator = fields.indexOf("-", 6);
     const type = separator === -1 ? undefined : fields[separator + 1];
     const options = separator === -1 ? undefined : fields[separator + 3];
@@ -163,7 +167,11 @@ function linuxMounts(): Mount[] | undefined {
       options: options.split(",").map(decode),
     });
   }
-  return mounts;
+  if (mounts.length === 0) return undefined;
+  // servingMount reads a descriptor's fdinfo too; the checkout's decides availability here, once, so a later one that
+  // cannot be read propagates its error and one that names no mount, or an unlisted one, makes servingMount throw.
+  const checkoutFdinfo = withFdinfo(checkout, procText);
+  return checkoutFdinfo === undefined || mountIdOf(checkoutFdinfo) === undefined ? undefined : mounts;
 }
 
 /** True when `inner` equals `ancestor` or lies beneath it on a path-segment boundary; `/` contains every path. */
@@ -172,14 +180,14 @@ const beneath = (inner: string, ancestor: string): boolean =>
 
 // Linux's asm-generic O_PATH value, which fs.constants does not export. An open with it names a directory without
 // read permission and without side effects, not even an overlay copy-up.
-const O_PATH = 0o10000000;
+const oPath = 0o10000000;
 
 /**
  * Opens a descriptor naming the Linux directory at `real`, returns what `read` returns for the descriptor's
  * `/proc/self/fdinfo` path, and closes it. An error opening `real`, a non-directory included, propagates.
  */
 function withFdinfo<T>(real: string, read: (fdinfo: string) => T): T {
-  const fd = fs.openSync(real, O_PATH | fs.constants.O_DIRECTORY);
+  const fd = fs.openSync(real, oPath | fs.constants.O_DIRECTORY);
   try {
     return read(`/proc/self/fdinfo/${fd}`);
   } finally {
@@ -187,15 +195,21 @@ function withFdinfo<T>(real: string, read: (fdinfo: string) => T): T {
   }
 }
 
+/** Returns the mount id the `mnt_id` line of a descriptor's fdinfo text names, or undefined when it has none. */
+function mountIdOf(fdinfo: string): string | undefined {
+  return /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+}
+
 /**
  * Returns the mount in `mounts` that serves the Linux directory at the real path `real`, read from that mount rather
- * than inferred from the path text, and the directory's path within the mount's filesystem. Throws when that mount is
- * not in `mounts` or `real` lies outside its mount point; an error opening `real`, a non-directory included, or
- * reading `/proc` propagates. Only search permission on the path is needed, so a write-only directory qualifies.
+ * than inferred from the path text, and the directory's path within the mount's filesystem. Throws when the
+ * descriptor's fdinfo names no mount, or one not in `mounts`, or `real` lies outside its mount point; an error opening
+ * `real`, a non-directory included, or reading `/proc` propagates. Only search permission on the path is needed, so a
+ * write-only directory qualifies.
  */
 function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; inner: string } {
   const fdinfo = withFdinfo(real, (file) => fs.readFileSync(file, "utf8"));
-  const id = /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+  const id = mountIdOf(fdinfo);
   const mount = mounts.find((m) => m.id === id);
   if (id === undefined || mount === undefined) {
     throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
@@ -214,10 +228,10 @@ function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; i
  * though identity cannot see it. An error opening a path or reading `/proc` propagates.
  */
 function checkoutPlaces(mounts: readonly Mount[]): (real: string) => boolean {
-  const own = servingMount(CHECKOUT, mounts);
+  const own = servingMount(checkout, mounts);
   const places = [{ device: own.mount.device, inner: own.inner }];
   for (const mount of mounts) {
-    if (beneath(mount.mountPoint, CHECKOUT)) places.push({ device: mount.device, inner: mount.root });
+    if (beneath(mount.mountPoint, checkout)) places.push({ device: mount.device, inner: mount.root });
   }
   return (real) => {
     const { mount, inner } = servingMount(real, mounts);
@@ -259,15 +273,15 @@ function visibleRealPath(given: string): string | undefined {
 // placement can judge them: ext2/3/4, xfs, btrfs, tmpfs, ramfs, zfs, f2fs, bcachefs, jfs, reiserfs, nilfs2,
 // vfat/msdos, exfat, ntfs3 and hfsplus. Any other, such as FUSE, NFS, SMB, 9p or Ceph, can write to a backing store
 // that no write-free check can locate.
-const SELF_CONTAINED = new Set([
+const selfContained = new Set([
   0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x858458F6, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x3153464A, 0x52654973,
   0x3434, 0x4D44, 0x2011BAB0, 0x7366746E, 0x482B,
 ]);
-const OVERLAY = 0x794C7630;
+const overlayFilesystem = 0x794C7630;
 
 /**
  * Throws a one-line refusal naming the temp directory `base` when a directory its writes reach, from its real path
- * `real` on, lies neither on a filesystem type in `SELF_CONTAINED` nor on an overlay the mount records `mounts`
+ * `real` on, lies neither on a filesystem type in `selfContained` nor on an overlay the mount records `mounts`
  * describe, or when such an overlay writes into a directory `inside` places in the checkout: the deepest existing
  * directory on the path its writes take below the overlay's upper directory, or its work directory, each resolved
  * from the text the overlay was mounted with. Each such directory is reached in turn. It writes nothing. An upper or
@@ -288,13 +302,13 @@ function checkBacking(
   for (let next = reached.pop(); next !== undefined; next = reached.pop()) {
     // Read as a bigint cut to 32 bits: a 32-bit build sign-extends a magic above 0x7FFFFFFF, such as btrfs's.
     const type = Number(BigInt.asUintN(32, fs.statfsSync(next.dir, { bigint: true }).type));
-    if (SELF_CONTAINED.has(type)) continue;
-    if (type !== OVERLAY || mounts === undefined) {
-      const why = type === OVERLAY
+    if (selfContained.has(type)) continue;
+    if (type !== overlayFilesystem || mounts === undefined) {
+      const why = type === overlayFilesystem
         ? "an overlay whose layers only the mount records name, and they cannot be read"
         : "which can store them in a place no write-free check can locate";
       throw new Error(
-        `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: its writes reach ${next.dir}, on ` +
+        `cannot confirm temp directory ${base} is outside the checkout ${checkout}: its writes reach ${next.dir}, on ` +
           `filesystem type 0x${type.toString(16)}, ${why}; set TMPDIR to a directory on a local filesystem outside ` +
           "the checkout",
       );
@@ -307,7 +321,7 @@ function checkBacking(
       // A relative layer names a place in the mounting process's working directory, which cannot be found from here.
       if (!path.posix.isAbsolute(given)) {
         throw new Error(
-          `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: the overlay ${kind} directory ` +
+          `cannot confirm temp directory ${base} is outside the checkout ${checkout}: the overlay ${kind} directory ` +
             `${given} is not an absolute path`,
         );
       }
@@ -327,7 +341,7 @@ function checkBacking(
       if (inside(landing)) {
         const where = layer === undefined ? "below" : "in";
         throw new Error(
-          `temp directory is inside the checkout ${CHECKOUT}: writes to ${base} land ${where} ${landing} through the ` +
+          `temp directory is inside the checkout ${checkout}: writes to ${base} land ${where} ${landing} through the ` +
             `overlay ${kind} directory ${given}`,
         );
       }
@@ -347,15 +361,16 @@ function checkBacking(
  * write nothing:
  * - identity, on every OS: the directory or an ancestor has the device and inode of the checkout or of a directory in
  *   it, as through a symlink or a bind mount;
- * - on Linux, when the mount records are readable, placement: the directory's place, read from the mount serving it,
- *   lies within the checkout's place or that of any mount inside the checkout, covered mounts included; and overlay
- *   backing: a directory an overlay serving it writes into fails placement or identity;
+ * - on Linux, when `linuxMounts` returns the mount records, placement: the directory's place, read from the mount
+ *   serving it, lies within the checkout's place or that of any mount inside the checkout, covered mounts included;
+ *   and overlay backing: a directory an overlay serving it writes into fails placement or identity;
  * - on Linux, the filesystem type of each directory its writes reach: an overlay is followed through the mount
- *   records and refused without them, and any type outside `SELF_CONTAINED` is refused.
+ *   records and refused without them, and any type outside `selfContained` is refused.
  * Off Linux, where no write-free check learns a view's backing, an alias beyond identity goes undetected, such as a
- * network or FUSE view of the checkout. On Linux without the mount records, a directory on the device of any
- * directory the checkout walk reached is refused, as a covered checkout directory bound there cannot be ruled out; an
- * alias elsewhere of a filesystem mounted at a checkout path that another mount covers still goes undetected.
+ * network or FUSE view of the checkout. On Linux without the mount records, as where procfs is absent or masked, its
+ * mountinfo lists no mount, or the checkout's fdinfo names none, a directory on the device of any directory the
+ * checkout walk reached is refused, as a covered checkout directory bound there cannot be ruled out; an alias
+ * elsewhere of a filesystem mounted at a checkout path that another mount covers still goes undetected.
  */
 function tempParent(): { dir: string; id: string } {
   const base = os.tmpdir();
@@ -369,10 +384,10 @@ function tempParent(): { dir: string; id: string } {
   const mounts = linux ? linuxMounts() : undefined;
   const placed = mounts === undefined ? (): boolean => false : checkoutPlaces(mounts);
   const inside = (dir: string): boolean => placed(dir) || identified(dir);
-  if (inside(real)) throw new Error(`temp directory is inside the checkout ${CHECKOUT}: ${base}`);
+  if (inside(real)) throw new Error(`temp directory is inside the checkout ${checkout}: ${base}`);
   if (linux && mounts === undefined && devices.has(held.dev)) {
     throw new Error(
-      `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: without readable mount records, a ` +
+      `cannot confirm temp directory ${base} is outside the checkout ${checkout}: without readable mount records, a ` +
         "directory on a filesystem of the checkout cannot be shown to be outside it; set TMPDIR to a directory on " +
         "another local filesystem or make /proc/self/mountinfo and /proc/self/fdinfo readable",
     );
@@ -388,7 +403,7 @@ function tempParent(): { dir: string; id: string } {
 // Evaluated once, at collection: a throw fails the file before any hook or test runs, and every fixture is allocated
 // in this validated directory rather than in a fresh reading of os.tmpdir(). Its identity, the one the checks judged,
 // is compared before each allocation, so a directory put at that path afterwards receives no fixture.
-const { dir: TEMP_PARENT, id: TEMP_PARENT_ID } = tempParent();
+const { dir: tempParentDir, id: tempParentId } = tempParent();
 
 /** The stats of `p` itself, never of a symlink's target, or undefined when nothing is reachable at `p`. */
 function lstatAt(p: string): fs.BigIntStats | undefined {
@@ -407,19 +422,20 @@ function lstatAt(p: string): fs.BigIntStats | undefined {
 const fixtures = new Map<TaskContext["task"], Fixture>();
 
 function acquire(task: TaskContext["task"]): void {
-  const parent = lstatAt(TEMP_PARENT);
-  if (parent === undefined || identity(parent) !== TEMP_PARENT_ID) {
+  const parent = lstatAt(tempParentDir);
+  if (parent === undefined || identity(parent) !== tempParentId) {
     throw new Error(
-      `temp directory ${JSON.stringify(TEMP_PARENT)} was replaced after it was checked; refusing to allocate in it`,
+      `temp directory ${JSON.stringify(tempParentDir)} was replaced after it was checked; refusing to allocate in it`,
     );
   }
   // Allocated before registration, so an entry exists only for a directory this test actually acquired.
-  const dir = fs.mkdtempSync(path.join(TEMP_PARENT, "todo-test-"));
+  const dir = fs.mkdtempSync(path.join(tempParentDir, "todo-test-"));
   const made = fs.lstatSync(dir, { bigint: true });
   const uid = process.getuid?.();
   const owned = uid === undefined || (Number(made.uid) === uid && (Number(made.mode) & 0o077) === 0);
   // Every fixture file's access-controlled parent is this private directory, rechecked by verify() before each change;
-  // Node lacks openat-style removal: anyone allowed to rename entries in TEMP_PARENT can swap it between check and use.
+  // Node lacks openat-style removal: anyone allowed to rename entries in tempParentDir can swap it between
+  // check and use.
   if (!made.isDirectory() || !owned) {
     throw new Error(
       `temp directory ${JSON.stringify(dir)} is not a directory private to this user; refusing to use it as a fixture`,
@@ -439,7 +455,7 @@ function acquire(task: TaskContext["task"]): void {
         cwd: () => dir,
         stdout: (text) => { out.push(text); },
         stderr: (text) => { err.push(text); },
-        now: () => new Date(NOW),
+        now: () => new Date(now),
         ...overrides,
       };
       const code = entry(args, io);
@@ -652,7 +668,7 @@ async function importCli(
 describe("error and edge cases", () => {
   it("add rejects an empty or whitespace-only title", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     for (const args of [["add"], ["add", "   "]]) {
       expect(run(args)).toEqual(failure("Error: title is required\n"));
@@ -674,7 +690,7 @@ describe("error and edge cases", () => {
   const invalidIdTitle = "done and remove reject an invalid id: %s";
   it.each(invalidIds)(invalidIdTitle, (label, ids) => {
     const { file, run } = fixture(invalidIdTitle.replace("%s", () => label));
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     for (const command of ["done", "remove"]) {
       expect(run([command, ...ids])).toEqual(failure("Error: id must be a positive integer\n"));
@@ -684,7 +700,7 @@ describe("error and edge cases", () => {
 
   it("done and remove reject an unknown id", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     for (const command of ["done", "remove"]) {
       expect(run([command, "99"])).toEqual(failure("Error: no task with id 99\n"));
@@ -694,7 +710,7 @@ describe("error and edge cases", () => {
 
   it("done on a completed task reports it and changes nothing", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     expect(run(["done", "1"])).toEqual(success("Task 1 is already done\n"));
     expect(bytes(file).equals(before)).toBe(true);
@@ -702,7 +718,7 @@ describe("error and edge cases", () => {
 
   it("unknown command prints the error and usage", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     expect(run(["frobnicate"])).toEqual(failure("Error: unknown command \"frobnicate\"\n" + USAGE));
     expect(bytes(file).equals(before)).toBe(true);
@@ -769,7 +785,7 @@ describe("error and edge cases", () => {
   it("permission denied is an I/O failure", (ctx) => {
     const fx = fixture(ctx.task);
     const { file, run } = fx;
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     // Both mode changes go through a descriptor of the file checked below, so no other file put at this path gets them.
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -808,7 +824,7 @@ describe("error and edge cases", () => {
     // Named like the temporary file the fixed suffix below derives, so the real save refuses the target at its
     // collision check, before it creates or writes anything and whatever the OS permissions allow.
     const file = path.join(dir, ".todo-0123456789ab.tmp");
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     const calls: StoreCall[] = [];
     const scope = importScope(ctx.onTestFinished);
@@ -884,7 +900,7 @@ describe("help and dispatch", () => {
       },
       now: () => {
         accessed.push("now");
-        return new Date(NOW);
+        return new Date(now);
       },
     };
     for (const args of [["--help"], ["--help", "add"], []]) {
@@ -947,7 +963,7 @@ describe("help and dispatch", () => {
 
   it("list ignores extra operands, --help included", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     for (const args of [["list", "--help"], ["list", "extra", "--help"]]) {
       expect(run(args)).toEqual(success("[x] 1 Buy milk\n[ ] 2 Call Sam\n"));
@@ -964,7 +980,7 @@ describe("success output", () => {
 
   it("list prints one line per task", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     expect(run(["list"])).toEqual(success("[x] 1 Buy milk\n[ ] 2 Call Sam\n"));
     expect(bytes(file).equals(before)).toBe(true);
@@ -972,14 +988,14 @@ describe("success output", () => {
 
   it("done prints the completed task", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     expect(run(["done", "2"])).toEqual(success("Completed task 2\n"));
     expect(load(file).tasks.find((t) => t.id === 2)?.done).toBe(true);
   });
 
   it("remove prints the removed task", ({ task }) => {
     const { file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     expect(run(["remove", "2"])).toEqual(success("Removed task 2\n"));
     expect(load(file)).toEqual({
       nextId: 3,
@@ -994,10 +1010,10 @@ describe("success output", () => {
       {
         args: ["add", "Buy", "milk"],
         line: "Added task 1: Buy milk\n",
-        state: { nextId: 2, tasks: [{ id: 1, title: "Buy milk", done: false, createdAt: NOW }] },
+        state: { nextId: 2, tasks: [{ id: 1, title: "Buy milk", done: false, createdAt: now }] },
       },
       {
-        seed: SEED,
+        seed: defaultSeed,
         args: ["done", "2"],
         line: "Completed task 2\n",
         state: {
@@ -1009,7 +1025,7 @@ describe("success output", () => {
         },
       },
       {
-        seed: SEED,
+        seed: defaultSeed,
         args: ["remove", "2"],
         line: "Removed task 2\n",
         state: { nextId: 3, tasks: [{ id: 1, title: "Buy milk", done: true, createdAt: seeded }] },
@@ -1060,7 +1076,7 @@ describe("defaults and injection", () => {
   it("records the injected clock as createdAt", ({ task }) => {
     const { file, run } = fixture(task);
     expect(run(["add", "x"]).code).toBe(0);
-    expect(load(file).tasks[0]?.createdAt).toBe(NOW);
+    expect(load(file).tasks[0]?.createdAt).toBe(now);
   });
 
   it("keeps a multi-line title on one list line", ({ task }) => {
@@ -1087,7 +1103,7 @@ describe("error translation", () => {
 
   it("a failing clock becomes one diagnostic and leaves the store untouched", ({ task }) => {
     const { dir, file, run } = fixture(task);
-    fs.writeFileSync(file, SEED);
+    fs.writeFileSync(file, defaultSeed);
     const before = bytes(file);
     const reached: string[] = [];
     const cwd = (): string => {
