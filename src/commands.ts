@@ -7,48 +7,34 @@ export interface TodoData { nextId: number; tasks: Task[] }
 
 /** The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells
  * the caller to save `data`. On failure, `error` is the message without the `Error: ` prefix. */
-export type CommandResult =
-  | { ok: true; data: TodoData; changed: boolean; output: string }
+export type CommandResult = { ok: true; data: TodoData; changed: boolean; output: string }
   | { ok: false; error: string };
 
 /** A pure command. It never mutates `data` or `args`; `now` is an ISO 8601 UTC timestamp, used only by `add`. */
 export type Command = (data: TodoData, args: readonly string[], now: string) => CommandResult;
 
-type TaskLookup = { ok: true; task: Task } | { ok: false; error: string };
-
 function add(data: TodoData, args: readonly string[], now: string): CommandResult {
   const title = args.join(" ").trim();
   if (title === "") return { ok: false, error: "title is required" };
-  // Allocation stops here: the highest id ever issued is 9007199254740990 and the highest stored nextId is
-  // 9007199254740991, both safe integers that load accepts, so no file is written that load would reject
-  // and no id can wrap around to an earlier one.
+  // Allocation stops here: the highest id issued is 9007199254740990 and the highest stored nextId 9007199254740991,
+  // both safe integers load accepts, so no file is written that load would reject and no id wraps to an earlier one.
   if (data.nextId === Number.MAX_SAFE_INTEGER) return { ok: false, error: "no more task ids available" };
   const task: Task = { id: data.nextId, title, done: false, createdAt: now };
-  return {
-    ok: true,
-    data: { nextId: data.nextId + 1, tasks: [...data.tasks, task] },
-    changed: true,
-    output: `Added task ${task.id}: ${title}`,
-  };
+  return { ok: true, data: { nextId: data.nextId + 1, tasks: [...data.tasks, task] }, changed: true,
+    output: `Added task ${task.id}: ${title}` };
 }
 
 function list(data: TodoData): CommandResult {
-  const lines = [...data.tasks]
-    .sort((a, b) => a.id - b.id)
+  const lines = [...data.tasks].sort((a, b) => a.id - b.id)
     .map((t) => `${t.done ? "[x]" : "[ ]"} ${t.id} ${t.title.replace(/\r\n|\r|\n/g, " ")}`);
   return { ok: true, data, changed: false, output: lines.length === 0 ? "No tasks." : lines.join("\n") };
 }
 
-function parseId(args: readonly string[]): number | undefined {
-  const [raw] = args;
-  if (args.length !== 1 || raw === undefined || !/^[1-9][0-9]*$/.test(raw)) return undefined;
-  const id = Number(raw);
-  return Number.isSafeInteger(id) ? id : undefined;
-}
-
+type TaskLookup = { ok: true; task: Task } | { ok: false; error: string };
 function findTask(data: TodoData, args: readonly string[]): TaskLookup {
-  const id = parseId(args);
-  if (id === undefined) return { ok: false, error: "id must be a positive integer" };
+  const [raw] = args;
+  const id = args.length === 1 && raw !== undefined && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(id)) return { ok: false, error: "id must be a positive integer" };
   const task = data.tasks.find((t) => t.id === id);
   return task === undefined ? { ok: false, error: `no task with id ${id}` } : { ok: true, task };
 }
@@ -72,9 +58,5 @@ function remove(data: TodoData, args: readonly string[]): CommandResult {
 
 /** The command table, keyed by command name. Errors: `add` reports `title is required` or `no more task ids available`;
  * `done` and `remove` report `id must be a positive integer` or `no task with id <id>`. */
-export const commands: Readonly<Record<"add" | "list" | "done" | "remove", Command>> = Object.freeze({
-  add,
-  list,
-  done,
-  remove,
-});
+export const commands: Readonly<Record<"add" | "list" | "done" | "remove", Command>> =
+  Object.freeze({ add, list, done, remove });

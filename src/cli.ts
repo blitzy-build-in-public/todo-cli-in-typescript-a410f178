@@ -4,18 +4,11 @@ import { commands, type CommandResult } from "./commands.js";
 import { canonicalPath, load, resolveStorePath, save } from "./store.js";
 
 /** Process-facing I/O for `main`: environment, working directory, standard streams and clock. */
-export interface CliIo {
-  env: Readonly<Record<string, string | undefined>>;
-  cwd(): string;
-  stdout(text: string): void;
-  stderr(text: string): void;
-  now(): Date;
-}
+export interface CliIo { env: Readonly<Record<string, string | undefined>>; cwd(): string; stdout(text: string): void;
+  stderr(text: string): void; now(): Date }
 
-const processIo = (): CliIo => ({
-  env: process.env, cwd: () => process.cwd(), now: () => new Date(),
-  stdout: (text) => { process.stdout.write(text); }, stderr: (text) => { process.stderr.write(text); },
-});
+const processIo = (): CliIo => ({ env: process.env, cwd: () => process.cwd(), now: () => new Date(),
+  stdout: (text) => { process.stdout.write(text); }, stderr: (text) => { process.stderr.write(text); } });
 
 /** The usage text, ending in a newline: on stdout for `--help` or no command, on stderr after an unknown command. */
 export const USAGE: string = `Usage: todo <command> [arguments]
@@ -38,14 +31,12 @@ function errorText(err: unknown): string {
   try { return err instanceof Error ? String(err.message) : String(err); } catch { return "unknown error"; }
 }
 
-/**
- * Runs one invocation on the user arguments (`process.argv.slice(2)`) and returns the exit code: 0 for success, usage
+/** Runs one invocation on the user arguments (`process.argv.slice(2)`) and returns the exit code: 0 for success, usage
  * or an already-done task, 1 for an unknown command or a failure. An unknown command writes its error, with line breaks
  * (CR and LF) in the name shown as `\r` and `\n`, then `USAGE` to `io.stderr`. A known command loads the store before
  * it runs, so a storage failure outranks an argument error. Command, storage and working-directory failures go to
  * `io.stderr` as `Error: <message>`, without a stack, and `main` returns 1. Throws from the `io` stream and clock
- * callbacks, and an invalid clock date, propagate unhandled; a failed success write comes after any save.
- */
+ * callbacks, and an invalid clock date, propagate unhandled; a failed success write comes after any save. */
 export function main(argv: readonly string[], io: CliIo = processIo()): number {
   const name = argv[0];
   if (name === undefined || name === "--help") {

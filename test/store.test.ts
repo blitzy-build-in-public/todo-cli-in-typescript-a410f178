@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { canonicalPath, load, resolveStorePath, save } from "../src/store.js";
 import type { TodoData } from "../src/commands.js";
 
@@ -17,6 +18,41 @@ const TEMP_NAME = /^\.todo-.*\.tmp$/i;
 
 let dir: string;
 let file: string;
+
+/** The checkout's real path, which no fixture directory may lie inside. */
+const CHECKOUT = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
+
+/**
+ * Throws unless `os.tmpdir()` is absolute and the directory `mkdtempSync` allocates fixtures in lies outside the
+ * checkout, so no test writes into the repository. That directory is the parent of the joined `todo-test-` prefix,
+ * not `os.tmpdir()` itself: `path.join` collapses `..` before symlinks resolve, so `<checkout>/link/..` is checked as
+ * `<checkout>`. Filesystem identity, not path text, decides containment: no ancestor of that directory's real path may
+ * share the checkout's device and inode, so a symlink, bind mount or case variant cannot hide the checkout. A missing
+ * directory fails with the native `realpathSync` error. It runs once in `beforeAll`, so a refusal skips every test
+ * before `beforeEach` allocates anything or `afterEach` runs.
+ */
+function assertExternalTempBase(): void {
+  const base = os.tmpdir();
+  if (!path.isAbsolute(base)) {
+    throw new Error(`temp base is not an absolute path: ${base}`);
+  }
+  const real = fs.realpathSync.native(path.dirname(path.join(base, "todo-test-")));
+  const checkout = fs.statSync(CHECKOUT, { bigint: true });
+  // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
+  for (let ancestor = real; ; ancestor = path.dirname(ancestor)) {
+    const id = fs.statSync(ancestor, { bigint: true });
+    if (id.dev === checkout.dev && id.ino === checkout.ino) {
+      throw new Error(`temp base ${base} (real path ${real}) is inside the checkout ${CHECKOUT}`);
+    }
+    if (path.dirname(ancestor) === ancestor) {
+      return;
+    }
+  }
+}
+
+beforeAll(() => {
+  assertExternalTempBase();
+});
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"));
@@ -67,6 +103,28 @@ describe("resolveStorePath", () => {
       expect(resolveStorePath(env, dir)).toBe(path.join(dir, "todos.json"));
     }
   });
+
+  it.each<[value: unknown]>([
+    [1],
+    [true],
+    [{}],
+    [["x.json"]],
+  ])("defaults to todos.json in cwd when TODO_FILE is the non-string %j", (value) => {
+    const env = { TODO_FILE: value } as unknown as Record<string, string>;
+    expect(resolveStorePath(env, dir)).toBe(path.join(dir, "todos.json"));
+  });
+
+  it("reads TODO_FILE once", () => {
+    let reads = 0;
+    const env = {
+      get TODO_FILE(): string {
+        reads += 1;
+        return reads === 1 ? "first.json" : "second.json";
+      },
+    };
+    expect(resolveStorePath(env, dir)).toBe(path.resolve(dir, "first.json"));
+    expect(reads).toBe(1);
+  });
 });
 
 describe("load", () => {
@@ -97,13 +155,13 @@ describe("load", () => {
     ["a top-level array", "[]", "expected an object"],
     ["null", "null", "expected an object"],
     ["a number", "42", "expected an object"],
-    ["a missing nextId", '{"tasks":[]}', "nextId must be a positive integer"],
-    ["a string nextId", '{"nextId":"1","tasks":[]}', "nextId must be a positive integer"],
-    ["a zero nextId", '{"nextId":0,"tasks":[]}', "nextId must be a positive integer"],
-    ["a fractional nextId", '{"nextId":1.5,"tasks":[]}', "nextId must be a positive integer"],
-    ["an unsafe nextId", '{"nextId":9007199254740992,"tasks":[]}', "nextId must be a positive integer"],
-    ["missing tasks", '{"nextId":1}', "tasks must be an array"],
-    ["an object as tasks", '{"nextId":1,"tasks":{}}', "tasks must be an array"],
+    ["a missing nextId", JSON.stringify({ tasks: [] }), "nextId must be a positive integer"],
+    ["a string nextId", fileText("1", []), "nextId must be a positive integer"],
+    ["a zero nextId", fileText(0, []), "nextId must be a positive integer"],
+    ["a fractional nextId", fileText(1.5, []), "nextId must be a positive integer"],
+    ["an unsafe nextId", fileText(9007199254740992, []), "nextId must be a positive integer"],
+    ["missing tasks", JSON.stringify({ nextId: 1 }), "tasks must be an array"],
+    ["an object as tasks", fileText(1, {}), "tasks must be an array"],
     ["a null task", fileText(2, [null]), "invalid task at index 0"],
     ["an array task", fileText(2, [[]]), "invalid task at index 0"],
     ["a string id", fileText(2, [taskJson({ id: "1" })]), "invalid task at index 0"],
@@ -157,6 +215,27 @@ describe("load", () => {
     save(file, loaded);
     expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(known, null, 2) + "\n");
   });
+
+  // Raw bytes, which lossy decoding would accept as U+FFFD. Only the prefix and a non-empty reason are asserted.
+  it("reports malformed UTF-8 and leaves the file's bytes unchanged", () => {
+    const [before = "", after = ""] = fileText(2, [taskJson({ title: "|" })]).split("|");
+    const bytes = Buffer.concat([Buffer.from(before), Buffer.from([0xff, 0xfe]), Buffer.from(after)]);
+    expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ tasks: [{ title: "\uFFFD\uFFFD" }] });
+    fs.writeFileSync(file, bytes);
+    const error = thrown(() => load(file));
+    const prefix = `cannot read ${path.resolve(file)}: `;
+    expect(error).toBeInstanceOf(Error);
+    const message = error instanceof Error ? error.message : "";
+    expect(message.startsWith(prefix)).toBe(true);
+    expect(message.slice(prefix.length)).not.toBe("");
+    expect(fs.readFileSync(file).equals(bytes)).toBe(true);
+  });
+
+  it("accepts a title holding an encoded U+FFFD", () => {
+    writeRaw(fileText(2, [taskJson({ title: "a\uFFFDb" })]));
+    expect(fs.readFileSync(file).includes(Buffer.from([0xef, 0xbf, 0xbd]))).toBe(true);
+    expect(load(file).tasks[0]?.title).toBe("a\uFFFDb");
+  });
 });
 
 describe("save and load", () => {
@@ -171,7 +250,7 @@ describe("save and load", () => {
   });
 
   it("replaces an existing file with two-space indentation and a trailing newline", () => {
-    writeRaw('{"nextId":1,"tasks":[]}');
+    writeRaw(fileText(1, []));
     save(file, DATA);
     expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(DATA, null, 2) + "\n");
     expect(fs.readdirSync(dir)).toEqual(["todos.json"]);
@@ -183,6 +262,18 @@ describe("save and load", () => {
     expect(fs.statSync(file).mode & 0o077).toBe(0);
   });
 
+  // Windows symlinks need extra privileges, so the link fixtures run on Linux and macOS only.
+  it.skipIf(process.platform === "win32")("saves through a symlink into the linked file and keeps the link", () => {
+    const real = path.join(dir, "real.json");
+    fs.writeFileSync(real, fileText(1, []));
+    fs.symlinkSync("real.json", file);
+    save(file, DATA);
+    expect(fs.lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(file)).toBe("real.json");
+    expect(fs.readFileSync(real, "utf8")).toBe(JSON.stringify(DATA, null, 2) + "\n");
+    expect(fs.readdirSync(dir).sort()).toEqual(["real.json", "todos.json"]);
+  });
+
   it("round-trips the largest safe ids", () => {
     const data: TodoData = {
       nextId: 9007199254740991,
@@ -190,6 +281,16 @@ describe("save and load", () => {
     };
     save(file, data);
     expect(load(file)).toEqual(data);
+  });
+
+  it("writes keys as nextId, tasks and id, title, done, createdAt whatever order the caller built", () => {
+    const reordered: TodoData = {
+      tasks: DATA.tasks.map(({ id, title, done, createdAt }) => ({ createdAt, done, title, id })),
+      nextId: DATA.nextId,
+    };
+    expect(JSON.stringify(reordered)).not.toBe(JSON.stringify(DATA));
+    save(file, reordered);
+    expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(DATA, null, 2) + "\n");
   });
 });
 
@@ -227,6 +328,105 @@ describe("save failures", () => {
       expect(fs.readdirSync(dir)).toEqual([]);
     }
   });
+
+  // Windows symlinks need extra privileges, so the link fixtures run on Linux and macOS only.
+  it.skipIf(process.platform === "win32").each([
+    ["a direct link", ["todos.json"]],
+    ["a two-link chain", ["todos.json", "hop.json"]],
+  ])("a dangling link ending at the candidate is refused: %s", (_label, links) => {
+    const candidate = ".todo-0123456789ab.tmp";
+    links.forEach((name, i) => fs.symlinkSync(links[i + 1] ?? candidate, path.join(dir, name)));
+    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
+    expect(fs.readlinkSync(file)).toBe(links[1] ?? candidate);
+    expect(fs.readdirSync(dir).sort()).toEqual([...links].sort());
+  });
+
+  // The Check compares the name `file` gives, so a live link named like the candidate is refused, not left to EEXIST.
+  it.skipIf(process.platform === "win32")("a live link named like the candidate is refused", () => {
+    const real = path.join(dir, "real.json");
+    const link = path.join(dir, ".todo-0123456789ab.tmp");
+    fs.writeFileSync(real, fileText(1, []));
+    const before = fs.readFileSync(real);
+    fs.symlinkSync("real.json", link);
+    const error = thrown(() => save(link, DATA, () => "0123456789ab"));
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(link)}` });
+    expect(fs.readlinkSync(link)).toBe("real.json");
+    expect(fs.readFileSync(real).equals(before)).toBe(true);
+    expect(fs.readdirSync(dir).sort()).toEqual([".todo-0123456789ab.tmp", "real.json"]);
+  });
+
+  // Linux only: other systems refuse non-UTF-8 names. Read lossily, the hop's name would miss the candidate.
+  it.skipIf(process.platform !== "linux")("a dangling chain through a non-UTF-8 link name is refused", () => {
+    const hop = Buffer.from([0x62, 0xff, 0x2e, 0x6a]);
+    const hopPath = Buffer.concat([Buffer.from(dir + path.sep), hop]);
+    fs.symlinkSync(hop, file);
+    fs.symlinkSync(".todo-0123456789ab.tmp", hopPath);
+    const error = thrown(() => save(file, DATA, () => "0123456789ab"));
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(file)}` });
+    expect(fs.readlinkSync(file, "buffer").equals(hop)).toBe(true);
+    expect(fs.readlinkSync(hopPath, "utf8")).toBe(".todo-0123456789ab.tmp");
+    const names = fs.readdirSync(dir, { encoding: "buffer" }).map((n) => n.toString("hex"));
+    expect(names.sort()).toEqual([hop.toString("hex"), Buffer.from("todos.json").toString("hex")].sort());
+  });
+
+  // A link ending in another directory does not alias the candidate, so it is replaced like any dangling link.
+  it.skipIf(process.platform === "win32")("a dangling link ending at the candidate name elsewhere is replaced", () => {
+    fs.mkdirSync(path.join(dir, "sub"));
+    fs.symlinkSync(path.join("sub", ".todo-0123456789ab.tmp"), file);
+    save(file, DATA, () => "0123456789ab");
+    expect(fs.lstatSync(file).isFile()).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(DATA, null, 2) + "\n");
+    expect(fs.readdirSync(path.join(dir, "sub"))).toEqual([]);
+    expect(fs.readdirSync(dir).sort()).toEqual(["sub", "todos.json"]);
+  });
+
+  it.each<unknown>(["/../../escape", "sub/x", "a\\b", "a:b", "", "..", undefined])(
+    "an unsafe suffix is refused before anything is created: %j",
+    (id) => {
+      const nested = path.join(dir, "sub", "todos.json");
+      fs.mkdirSync(path.dirname(nested));
+      const error = thrown(() => save(nested, DATA, () => id as string));
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message: `invalid temporary file suffix ${String(id)}` });
+      expect(fs.readdirSync(dir)).toEqual(["sub"]);
+      expect(fs.readdirSync(path.dirname(nested))).toEqual([]);
+    },
+  );
+
+  // The unnamed-stream form and the candidate's 8.3 short names, also after four collisions, alias it on Windows.
+  it.skipIf(process.platform !== "win32").each([".todo-0123456789ab.tmp::$DATA", "TODO-0~1.TMP", "TOAB12~5.TMP"])(
+    "a Windows alias of the candidate is refused: %s",
+    (name) => {
+      const target = path.join(dir, name);
+      const error = thrown(() => save(target, DATA, () => "0123456789ab"));
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message: `temporary file name collides with ${path.resolve(target)}` });
+      expect(fs.readdirSync(dir)).toEqual([]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([".todo-0123456789ab.tmp::$DATA", "TODO-0~1.TMP"])(
+    "a Windows alias name is an ordinary file name elsewhere: %s",
+    (name) => {
+      const target = path.join(dir, name);
+      save(target, DATA, () => "0123456789ab");
+      expect(load(target)).toEqual(DATA);
+      expect(fs.readdirSync(dir)).toEqual([name]);
+    },
+  );
+
+  // Outside the candidate's 8.3 family, so it is a distinct file on every OS.
+  it("an existing file with an 8.3-style name is replaced", () => {
+    const target = path.join(dir, "report~1.tmp");
+    fs.writeFileSync(target, fileText(1, []));
+    save(target, DATA, () => "0123456789ab");
+    expect(load(target)).toEqual(DATA);
+    expect(fs.readdirSync(dir)).toEqual(["report~1.tmp"]);
+  });
 });
 
 // Symlinks are not created here because they need extra privileges on Windows.
@@ -239,4 +439,3 @@ describe("canonicalPath", () => {
     expect(canonicalPath(path.join(dir, "missing.js"))).toBe(path.resolve(dir, "missing.js"));
   });
 });
-
