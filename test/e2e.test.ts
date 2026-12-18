@@ -13,7 +13,6 @@ const stepTimeoutMs = 10_000;
 /** The device and inode of `s`, which name one directory whatever path reaches it. */
 const identity = (s: fs.BigIntStats): string => `${s.dev}:${s.ino}`;
 
-/** A checkout directory as the walk read it: its path, its device and inode, and its entries. */
 interface CheckoutDirectory {
   readonly dir: string;
   readonly id: string;
@@ -34,8 +33,8 @@ function* checkoutDirectories(base: string, dir = checkout): Generator<CheckoutD
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (e) {
     const code = e instanceof Error && "code" in e ? e.code : undefined;
-    // A build elsewhere can delete a directory mid-walk; one that no longer exists cannot be the temporary
-    // directory, one of its ancestors or the place its writes land.
+    // A build elsewhere can delete or replace a directory mid-walk. Its path then names no directory to
+    // list, so the walk skips it rather than failing.
     if (dir !== checkout && (code === "ENOENT" || code === "ENOTDIR")) return;
     // Containment cannot be proven for a subtree the test user cannot read, so the check fails closed.
     if (code === "EACCES" || code === "EPERM") {
@@ -47,7 +46,7 @@ function* checkoutDirectories(base: string, dir = checkout): Generator<CheckoutD
     throw e;
   }
   yield { dir, id, entries };
-  // Dirent.isDirectory() is false for a symlink, so the walk never follows a link and cannot cycle.
+  // Descends only into entries the listing reports as directories, which skips any it reports as a symlink.
   for (const entry of entries) {
     if (entry.isDirectory()) yield* checkoutDirectories(base, path.join(dir, entry.name));
   }
@@ -78,15 +77,32 @@ function beneath(inner: string, ancestor: string): boolean {
 }
 
 /**
+ * Returns the text of the procfs file `file`, or undefined when procfs does not serve it to this process, as
+ * where procfs is not mounted or the file is masked. Any other read error propagates.
+ */
+function procText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (e) {
+    const code = e instanceof Error && "code" in e ? e.code : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return undefined;
+    throw e;
+  }
+}
+
+/**
  * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN`
  * escapes (`\040` for a space, `\054` for a comma) decoded in its paths, its type and each super option.
- * Throws on a line it cannot parse; a read error propagates.
+ * Returns undefined when procfs does not serve that file or it lists no mount, as when it is masked with an
+ * empty file. Throws on a line it cannot parse.
  */
-function linuxMounts(): Mount[] {
+function linuxMounts(): Mount[] | undefined {
+  const text = procText("/proc/self/mountinfo");
+  if (text === undefined) return undefined;
   const decode = (field: string): string =>
     field.replace(/\\([0-7]{3})/g, (_escape: string, code: string) => String.fromCharCode(parseInt(code, 8)));
   const mounts: Mount[] = [];
-  for (const line of fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+  for (const line of text.split("\n")) {
     if (line === "") continue;
     // Fields: mount id, parent id, major:minor, root, mount point, mount options, optional fields, a lone
     // "-", then type, source and super options. The kernel escapes a comma inside an option's value, so the
@@ -116,7 +132,7 @@ function linuxMounts(): Mount[] {
       options: options.split(",").map(decode),
     });
   }
-  return mounts;
+  return mounts.length === 0 ? undefined : mounts;
 }
 
 /**
@@ -129,22 +145,22 @@ const oPath = 0o10000000;
 /**
  * Returns the place of the Linux directory at the real path `real`: the mount that serves the opened
  * directory, read from the kernel rather than inferred from the path text, and the directory's path within
- * that mount's filesystem. Needs no read permission on the directory. Throws when that mount is not in
- * `mounts` or `real` lies outside its mount point; an error opening `real` or reading `/proc` propagates.
+ * that mount's filesystem. Needs no read permission on the directory. Returns undefined when procfs does not
+ * serve the descriptor's fdinfo or it names no mount. Throws when that mount is not in `mounts` or `real`
+ * lies outside its mount point; an error opening `real` propagates.
  */
-function placeOf(real: string, mounts: readonly Mount[]): Place {
+function placeOf(real: string, mounts: readonly Mount[]): Place | undefined {
   const fd = fs.openSync(real, oPath | fs.constants.O_DIRECTORY);
-  let fdinfo: string;
+  let fdinfo: string | undefined;
   try {
-    fdinfo = fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
+    fdinfo = procText(`/proc/self/fdinfo/${fd}`);
   } finally {
     fs.closeSync(fd);
   }
-  const id = /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+  const id = fdinfo === undefined ? undefined : /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
+  if (id === undefined) return undefined;
   const mount = mounts.find((m) => m.id === id);
-  if (id === undefined || mount === undefined) {
-    throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
-  }
+  if (mount === undefined) throw new Error(`cannot find the mount serving ${real} in /proc/self/mountinfo`);
   const relative = path.posix.relative(mount.mountPoint, real);
   if (relative === ".." || relative.startsWith("../") || path.posix.isAbsolute(relative)) {
     throw new Error(`${real} lies outside its mount point ${mount.mountPoint}`);
@@ -152,32 +168,54 @@ function placeOf(real: string, mounts: readonly Mount[]): Place {
   return { mount, inner: path.posix.join(mount.root, relative) };
 }
 
-// Fixtures must never land in the checkout, and a relative base would reach the child, which runs in
-// <root>/work, as a TODO_FILE it resolves against that directory. Filesystem facts decide that a directory
-// is outside, so symlinks, "..", and case rules cannot hide the checkout; path text only adds refusals. The
-// checks run in turn, and only the last one writes:
-// - place (Linux only): the directory's path within its filesystem, read from the mount serving it, lies
-//   within the checkout's or within the root of any mount whose mount point is inside the checkout, covered
-//   mounts included. This refuses a bind alias of the checkout or of any directory in it, even one whose
-//   checkout path another mount now covers.
-// - overlay layers (Linux only): an overlay serving the directory writes into the directory's counterpart in
-//   its upperdir and into its workdir, which the mount table names as the mounter gave them; its lowerdirs
-//   are read-only. A layer is refused when relative, or when that destination's path text lies in the
-//   checkout as either spelling of the checkout names it, which holds even where another mount now covers
-//   that checkout directory. A layer that exists here also gets the identity check, and its destination the
-//   place and overlay-layer checks, recursively; a chain of overlays that returns to one it passed through
-//   is refused. A layer that does not exist here, such as the host path of a container's root overlay, gets
-//   the text check alone.
-// - identity (every OS): the directory or an ancestor has the device and inode of the checkout root or of
-//   any directory below it, found without following links, as through a symlink, a junction or a visible
-//   bind alias.
-// - probe (every OS), the one write: a directory created there appears inside the checkout, as through a
-//   FUSE or network view writing into a visible checkout directory, which neither the mount table nor
-//   identity attributes. The probe is removed whatever the outcome.
-// Not detected: a view the mount table cannot attribute that writes into a checkout directory hidden beneath
-// another mount, and off Linux an alias of a directory hidden beneath a mount inside the checkout, which is
-// not enumerated. A check that cannot complete throws, so the guard fails closed. The verified realpath is
-// returned for allocation and cleanup, so an alias that changes after the check cannot redirect them.
+/**
+ * Linux statfs types, as the kernel's include/uapi/linux/magic.h or, for JFS and ZFS, their own sources
+ * define them, of filesystems that keep their writes in themselves, at the directory's own place: local disk
+ * filesystems, tmpfs and ramfs. Any other type, such as FUSE, a network filesystem or a stacking one like
+ * eCryptfs, can store writes in a tree no check here places.
+ */
+const placedFilesystems = new Set<bigint>([
+  0xef53n, // ext2, ext3 and ext4
+  0x58465342n, // XFS
+  0x9123683en, // Btrfs
+  0xf2f52010n, // F2FS
+  0xca451a4en, // bcachefs
+  0x52654973n, // ReiserFS
+  0x3434n, // NILFS
+  0x3153464an, // JFS
+  0x2fc12fc1n, // ZFS
+  0x01021994n, // tmpfs
+  0x858458f6n, // ramfs
+]);
+
+/** The Linux statfs type of overlay, whose upper and work directories only mount records name. */
+const overlayFilesystem = 0x794c7630n;
+
+/**
+ * Returns the Linux statfs type of the filesystem serving `dir`, which statfs reads without procfs. 32-bit
+ * Linux reports it as a signed long that arrives sign-extended, so it is truncated to the magic's 32 bits.
+ */
+function filesystemType(dir: string): bigint {
+  return BigInt.asUintN(32, fs.statfsSync(dir, { bigint: true }).type);
+}
+
+// Returns the real path of the directory mkdtempSync(path.join(os.tmpdir(), "todo-test-")) creates in, once
+// read-only checks find that writes there do not land in the checkout; the guard itself writes nothing. A
+// relative base is refused too: the child runs in <root>/work and would resolve a relative TODO_FILE there.
+// Refused is a directory that:
+// - is, or has an ancestor that is, a checkout directory by device and inode, as through a symlink, a
+//   junction or a visible bind alias (every OS);
+// - is on, or is an overlay with an existing upper or work directory on, a filesystem type outside the
+//   allowed set in placedFilesystems (Linux);
+// - with mount records, lies within its filesystem in the checkout or under a mount inside it, covered mounts
+//   included, or is an overlay whose upper or work directory lands there or cannot be followed (Linux);
+// - without mount records, as where procfs is absent or masked, is on an overlay or shares a device with a
+//   checkout directory the walk reaches (Linux).
+// Not detected: off Linux, a FUSE or network view writing into the checkout; off Linux, an alias of a
+// checkout directory hidden beneath a mount; without mount records, an alias of a hidden checkout directory
+// on a device no directory the walk reaches has, as in a mount whose mount point another mount covers; an
+// overlay layer naming nothing in this mount namespace, which is judged by its path text alone. An error
+// reading what a check needs propagates.
 function externalTempParent(): string {
   const base = os.tmpdir();
   // The directory a "todo-test-" prefix names: path.join collapses ".." before any symlink is followed.
@@ -189,7 +227,12 @@ function externalTempParent(): string {
   const unconfirmed = (detail: string): Error =>
     new Error(`cannot confirm temporary directory ${base} is outside the checkout ${checkout}: ${detail}`);
   const inside = new Map<string, string>();
-  for (const { dir, id } of checkoutDirectories(base)) inside.set(id, dir);
+  // The device part of each identity, which every directory of one filesystem shares.
+  const devices = new Set<string>();
+  for (const { dir, id } of checkoutDirectories(base)) {
+    inside.set(id, dir);
+    devices.add(id.slice(0, id.indexOf(":")));
+  }
   // Throws when the real path `target` or one of its ancestors is a checkout directory; `context` ends the
   // refusal. A realpath holds no symlink or "..", so its lexical ancestors are its real ancestors.
   const checkIdentity = (target: string, context: string): void => {
@@ -200,72 +243,104 @@ function externalTempParent(): string {
     }
   };
   if (process.platform === "linux") {
+    // Throws unless `dir` is on a filesystem type in the allowed set or on an overlay, whose layers only the
+    // mount records place and which is refused below without them; `context` ends the refusal.
+    const requirePlaced = (dir: string, context: string): void => {
+      const type = filesystemType(dir);
+      if (placedFilesystems.has(type) || type === overlayFilesystem) return;
+      throw unconfirmed(
+        `${dir}${context} is on filesystem type 0x${type.toString(16)}, whose writes this check cannot place`,
+      );
+    };
+    requirePlaced(real, "");
     const mounts = linuxMounts();
-    const places = [placeOf(checkout, mounts)];
-    for (const mount of mounts) {
-      if (beneath(mount.mountPoint, checkout)) places.push({ mount, inner: mount.root });
-    }
-    // Normalized and without a trailing separator, so beneath() compares whole path segments.
-    const trimmed = (p: string): string => path.posix.normalize(p).replace(/(.)\/$/, "$1");
-    const spellings = [checkout, fileURLToPath(new URL("..", import.meta.url))].map(trimmed);
-    // Throws when writes to `real`, which reach `at` through the overlay layers `via` names, land in the
-    // checkout. `chain` holds the ids of the overlay mounts `via` passed through.
-    const checkWrites = (at: Place, via: string, chain: readonly string[]): void => {
-      if (places.some((place) => place.mount.device === at.mount.device && beneath(at.inner, place.inner))) {
-        throw refusal(
-          `${real}${via} is ${at.inner} on device ${at.mount.device}, which the checkout exposes`,
+    const checkoutPlace = mounts === undefined ? undefined : placeOf(checkout, mounts);
+    if (mounts === undefined || checkoutPlace === undefined) {
+      // Without mount records the place and layer checks cannot run, and an overlay's upper and work
+      // directories could lie in the checkout; the identity check below still runs.
+      if (filesystemType(real) === overlayFilesystem) {
+        throw unconfirmed(
+          `${real} is on an overlay, and without readable mount records its upper and work directories ` +
+            "cannot be checked",
         );
       }
-      if (at.mount.type !== "overlay") return;
-      if (chain.includes(at.mount.id)) {
-        throw unconfirmed(`writes to ${real}${via} return to overlay mount ${at.mount.id}`);
+      // A bind alias keeps its source's device, and the walk cannot reach a checkout directory hidden
+      // beneath a mount, so sharing a device with any directory it reached is refused.
+      const device = String(fs.statSync(real, { bigint: true }).dev);
+      if (devices.has(device)) {
+        throw unconfirmed(
+          `${real} shares device ${device} with the checkout, and without readable mount records an alias ` +
+            "of a checkout directory hidden beneath a mount cannot be ruled out; set TMPDIR to a directory " +
+            "on another filesystem",
+        );
       }
-      for (const option of at.mount.options) {
-        const equals = option.indexOf("=");
-        const key = option.slice(0, equals);
-        if (equals === -1 || (key !== "upperdir" && key !== "workdir")) continue;
-        // The overlay drops each backslash in a layer path and keeps the character after it.
-        const layer = option.slice(equals + 1).replace(/\\(.?)/gs, "$1");
-        const through = `${via} through overlay ${key} ${layer}`;
-        if (!path.posix.isAbsolute(layer)) throw unconfirmed(`writes to ${real}${through}, a relative path`);
-        // An upperdir mirrors the overlay's tree; a workdir stages entries at its own top.
-        const within = key === "upperdir" ? at.inner : "/";
-        const lands = trimmed(path.posix.join(layer, within));
-        if (spellings.some((spelling) => beneath(lands, spelling))) {
-          throw refusal(`writes to ${real}${through} land in ${lands}`);
-        }
-        let layerReal: string;
-        try {
-          layerReal = fs.realpathSync.native(layer);
-        } catch (e) {
-          const code = e instanceof Error && "code" in e ? e.code : undefined;
-          // The mounter's path names nothing here, so its text is all there is to check.
-          if (code === "ENOENT" || code === "ENOTDIR") continue;
-          throw e;
-        }
-        checkIdentity(layerReal, ` (writes to ${real}${through})`);
-        const layerAt = placeOf(layerReal, mounts);
-        const destination = { mount: layerAt.mount, inner: trimmed(path.posix.join(layerAt.inner, within)) };
-        checkWrites(destination, through, [...chain, at.mount.id]);
+    } else {
+      const places = [checkoutPlace];
+      for (const mount of mounts) {
+        if (beneath(mount.mountPoint, checkout)) places.push({ mount, inner: mount.root });
       }
-    };
-    checkWrites(placeOf(real, mounts), "", []);
+      const placeIn = (dir: string): Place => {
+        const place = placeOf(dir, mounts);
+        if (place === undefined) throw unconfirmed(`procfs gives no mount for ${dir}`);
+        return place;
+      };
+      // Normalized and without a trailing separator, so beneath() compares whole path segments.
+      const trimmed = (p: string): string => path.posix.normalize(p).replace(/(.)\/$/, "$1");
+      const spellings = [checkout, fileURLToPath(new URL("..", import.meta.url))].map(trimmed);
+      // Throws when writes to `real`, which reach `at` through the overlay layers `via` names, land in the
+      // checkout. `chain` holds the ids of the overlay mounts `via` passed through.
+      const checkWrites = (at: Place, via: string, chain: readonly string[]): void => {
+        const exposed = places.some(
+          (place) => place.mount.device === at.mount.device && beneath(at.inner, place.inner),
+        );
+        if (exposed) {
+          throw refusal(
+            `${real}${via} is ${at.inner} on device ${at.mount.device}, which the checkout exposes`,
+          );
+        }
+        if (at.mount.type !== "overlay") return;
+        if (chain.includes(at.mount.id)) {
+          throw unconfirmed(`writes to ${real}${via} return to overlay mount ${at.mount.id}`);
+        }
+        for (const option of at.mount.options) {
+          const equals = option.indexOf("=");
+          const key = option.slice(0, equals);
+          if (equals === -1 || (key !== "upperdir" && key !== "workdir")) continue;
+          // The overlay drops each backslash in a layer path and keeps the character after it.
+          const layer = option.slice(equals + 1).replace(/\\(.?)/gs, "$1");
+          const through = `${via} through overlay ${key} ${layer}`;
+          if (!path.posix.isAbsolute(layer)) {
+            throw unconfirmed(`writes to ${real}${through}, a relative path`);
+          }
+          // An upperdir mirrors the overlay's tree; a workdir stages entries at its own top.
+          const within = key === "upperdir" ? at.inner : "/";
+          const lands = trimmed(path.posix.join(layer, within));
+          if (spellings.some((spelling) => beneath(lands, spelling))) {
+            throw refusal(`writes to ${real}${through} land in ${lands}`);
+          }
+          let layerReal: string;
+          try {
+            layerReal = fs.realpathSync.native(layer);
+          } catch (e) {
+            const code = e instanceof Error && "code" in e ? e.code : undefined;
+            // The mounter's path names nothing here, so its text is all there is to check.
+            if (code === "ENOENT" || code === "ENOTDIR") continue;
+            throw e;
+          }
+          requirePlaced(layerReal, ` (writes to ${real}${through})`);
+          checkIdentity(layerReal, ` (writes to ${real}${through})`);
+          const layerAt = placeIn(layerReal);
+          const destination = {
+            mount: layerAt.mount,
+            inner: trimmed(path.posix.join(layerAt.inner, within)),
+          };
+          checkWrites(destination, through, [...chain, at.mount.id]);
+        }
+      };
+      checkWrites(placeIn(real), "", []);
+    }
   }
   checkIdentity(real, "");
-  const probe = fs.mkdtempSync(path.join(real, "todo-probe-"));
-  try {
-    const name = path.basename(probe);
-    for (const { dir, entries } of checkoutDirectories(base)) {
-      if (entries.some((entry) => entry.name === name)) {
-        throw new Error(
-          `temporary directory ${base} is inside the checkout ${checkout}: a directory created in ${real} ` +
-            `appeared as ${path.join(dir, name)}`,
-        );
-      }
-    }
-  } finally {
-    fs.rmSync(probe, { recursive: true, force: true });
-  }
   return real;
 }
 
@@ -279,7 +354,7 @@ const steps: ReadonlyArray<readonly [args: readonly string[], stdout: string]> =
 ];
 
 describe("compiled CLI", () => {
-  let root: string | undefined;
+  let root: { readonly path: string; readonly id: string } | undefined;
   let work: string;
   let dataFile: string;
 
@@ -289,9 +364,10 @@ describe("compiled CLI", () => {
 
   beforeEach(() => {
     root = undefined;
-    root = fs.mkdtempSync(path.join(externalTempParent(), "todo-test-"));
-    work = path.join(root, "work");
-    const dataDir = path.join(root, "data");
+    const dir = fs.mkdtempSync(path.join(externalTempParent(), "todo-test-"));
+    root = { path: dir, id: identity(fs.lstatSync(dir, { bigint: true })) };
+    work = path.join(dir, "work");
+    const dataDir = path.join(dir, "data");
     fs.mkdirSync(work);
     fs.mkdirSync(dataDir);
     // Deliberately not the default <work>/todos.json, so the final checks prove TODO_FILE was honoured.
@@ -299,14 +375,22 @@ describe("compiled CLI", () => {
   });
 
   afterEach(() => {
-    if (root !== undefined) fs.rmSync(root, { recursive: true, force: true });
+    if (root === undefined) return;
+    // A process that can rename entries in the temporary directory can put another directory at this path,
+    // which is refused rather than deleted. A swap before beforeEach read the identity, or between this check
+    // and the removal, is not detected.
+    const current = fs.lstatSync(root.path, { bigint: true, throwIfNoEntry: false });
+    if (current === undefined) return;
+    if (!current.isDirectory() || identity(current) !== root.id) {
+      throw new Error(`not removing ${root.path}: it is no longer the directory this test created`);
+    }
+    fs.rmSync(root.path, { recursive: true, force: true });
   });
 
   it("runs add, done, list and remove end to end", () => {
     // spawnSync blocks the event loop, so Vitest's timer cannot interrupt a step. The test enforces its own
-    // 30 s budget instead: it starts no step once the budget is spent and gives each child at most the
-    // remaining budget, never more than 10 s. SIGKILL cannot be ignored, so an overdue child ends and
-    // spawnSync returns (on Windows Node terminates the process regardless of the signal).
+    // 30 s budget instead: it starts no step once the budget is spent, and caps each step's timeout at 10 s
+    // and at what remains of the budget, sending SIGKILL to a child still running when that timeout expires.
     const deadline = performance.now() + testTimeoutMs;
     for (const [args, stdout] of steps) {
       const label = args.join(" ");
