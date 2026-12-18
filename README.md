@@ -9,7 +9,9 @@ npm install
 npm run build
 ```
 
-Then `npm link` makes the `todo` command available. Without linking, `node dist/cli.js` works in its place from the checkout only, for example `node dist/cli.js list`. From another working directory, stay in it and pass the absolute path to `dist/cli.js`, for example `node /path/to/todo/dist/cli.js list`, because the default task file and a relative `TODO_FILE` resolve against the current directory.
+For a hardened install, run `npm ci --include=optional --ignore-scripts` in place of `npm install`. It installs exactly the committed `package-lock.json`, checks each package against its recorded integrity and runs no dependency install scripts, so esbuild's postinstall cannot fall back to downloading an unverified binary. esbuild, which Vitest uses, then needs its locked `@esbuild/<platform>` package: confirm it was installed into this checkout with `npm ls @esbuild/<platform>`, for example `npm ls @esbuild/linux-x64`, which must list the package rather than `(empty)`, and if it is absent, stop rather than enable install scripts. Leave `ESBUILD_BINARY_PATH` unset unless it names an esbuild binary whose source and integrity you have verified.
+
+Then `npm link` makes the `todo` command available. It writes npm's global prefix, shown by `npm prefix -g`: there it silently replaces a global package named `todo`, and it fails with `EEXIST` if another package's `todo` command is present. Without linking, `node dist/cli.js` works in its place from the checkout only, for example `node dist/cli.js list`. From another working directory, stay in it and pass the absolute path to `dist/cli.js`, for example `node /path/to/todo/dist/cli.js list`, because the default task file and a relative `TODO_FILE` resolve against the current directory. To link without touching the global prefix, set npm's prefix to a fresh directory you own through the environment, for example `npm_config_prefix=<dir> npm link` from a POSIX shell, then run `<dir>/bin/todo` in place of `todo` (`<dir>\todo.cmd` on Windows).
 
 ## Usage
 
