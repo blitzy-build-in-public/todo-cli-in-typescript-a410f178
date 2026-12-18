@@ -1,8 +1,8 @@
-/** A stored task. `id` is a positive integer, never reused while commands run one at a time and nothing else
- * edits the file; `createdAt` is an ISO 8601 UTC timestamp. */
+/** A stored task. `id` is a positive safe integer, never reused while commands run one at a time and nothing
+ * else edits the file; `createdAt` is a UTC timestamp in the canonical form `toISOString()` generates. */
 export interface Task { id: number; title: string; done: boolean; createdAt: string }
 
-/** Task file. `nextId` (allocation counter) exceeds all task ids; `Number.MAX_SAFE_INTEGER` means ids are exhausted. */
+/** Task file. Allocation counter `nextId`: positive safe integer > all ids, exhausted at `Number.MAX_SAFE_INTEGER`. */
 export interface TodoData { nextId: number; tasks: Task[] }
 
 /** The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells
@@ -10,7 +10,7 @@ export interface TodoData { nextId: number; tasks: Task[] }
 export type CommandResult = { ok: true; data: TodoData; changed: boolean; output: string }
   | { ok: false; error: string };
 
-/** A pure command. It never mutates `data` or `args`; `now` is an ISO 8601 UTC timestamp, used only by `add`. */
+/** Pure: never mutates `data` or `args`; `now` is a canonical `toISOString()` UTC timestamp, used only by `add`. */
 export type Command = (data: TodoData, args: readonly string[], now: string) => CommandResult;
 
 function add(data: TodoData, args: readonly string[], now: string): CommandResult {

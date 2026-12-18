@@ -3,7 +3,6 @@ import { commands, type CommandResult, type Task, type TodoData } from "../src/c
 
 const NOW = "2026-12-16T21:31:00.000Z";
 
-/** Id arguments that `done` and `remove` must reject, each labelled for the test name. */
 const INVALID_IDS: readonly (readonly [label: string, args: readonly string[]])[] = [
   ["no id", []],
   ["abc", ["abc"]],
