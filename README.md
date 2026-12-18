@@ -9,7 +9,7 @@ npm install
 npm run build
 ```
 
-Then `npm link` makes the `todo` command available. Without linking, `node dist/cli.js` works in its place, for example `node dist/cli.js list`.
+Then `npm link` makes the `todo` command available. Without linking, `node dist/cli.js` works in its place from the checkout only, for example `node dist/cli.js list`. From another working directory, stay in it and pass the absolute path to `dist/cli.js`, for example `node /path/to/todo/dist/cli.js list`, because the default task file and a relative `TODO_FILE` resolve against the current directory.
 
 ## Usage
 
@@ -37,7 +37,7 @@ $ todo list
 [x] 1 Buy milk
 ```
 
-Success output goes to stdout with exit code 0. Errors go to stderr with exit code 1: for example, `todo done 99` prints `Error: no task with id 99`, and other messages include `Error: title is required`, `Error: id must be a positive integer` and `Error: unknown command "<name>"` followed by the usage text.
+Success output goes to stdout with exit code 0. Command and storage errors go to stderr with exit code 1: for example, `todo done 99` run after the session above, in the same directory, where the task file is usable and holds no task 99, prints `Error: no task with id 99`, and other messages include `Error: title is required`, `Error: id must be a positive integer` and `Error: unknown command "<name>"` followed by the usage text. A known command loads the task file first, so a storage failure such as `Error: cannot read <path>: <reason>` is reported before any argument or id error.
 
 ## Storage
 
