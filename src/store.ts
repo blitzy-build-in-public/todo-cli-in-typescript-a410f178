@@ -71,27 +71,27 @@ export function load(file: string): TodoData {
   return validate(file, value);
 }
 
-/** Saves `data` as two-space-indented JSON plus a newline to a temporary `.todo-<suffix>.tmp` beside the real file
- * `file` names (`file` itself when missing or a dangling link), then renames it over that file, keeping any link to it;
- * that file is never written in place. `suffix` (default: 12 random hex digits) must return `[A-Za-z0-9_-]+`. Throws
- * `invalid temporary file suffix <suffix>` or `temporary file name collides with <path>` before creating anything, and
- * Node's `fs` error as is, with no cleanup if creating the temporary file fails, else after its best-effort removal. */
+/** Saves `data` as two-space-indented JSON plus a newline to a temporary `.todo-<suffix>.tmp` beside `file`, then
+ * renames it over `file`, which is never written in place; a symlink at `file` is replaced, not followed. `suffix`
+ * (default: 12 random hex digits) must return `[A-Za-z0-9_-]+`. Throws `invalid temporary file suffix <suffix>` or
+ * `temporary file name collides with <path>` before creating anything, and Node's `fs` error as is, with no cleanup
+ * if creating the temporary file fails, else after its best-effort removal. */
 export function save(file: string, data: TodoData, suffix: () => string = () => randomBytes(6).toString("hex")): void {
   const tasks = data.tasks.map(({ id, title, done, createdAt }): Task => ({ id, title, done, createdAt }));
   const text = JSON.stringify({ nextId: data.nextId, tasks }, null, 2) + "\n";
   const id = suffix();
   if (typeof id !== "string" || !/^[\w-]+$/.test(id)) throw new Error(`invalid temporary file suffix ${String(id)}`);
-  // Beside the real target, so a symlink to it is kept and the rename stays on one filesystem, avoiding EXDEV.
-  const target = canonicalPath(file);
-  const tmp = path.join(path.dirname(target), ".todo-" + id + ".tmp");
+  // Beside `file`, so the rename stays on one filesystem, avoiding EXDEV, and replaces `file` itself, a link included.
+  const tmp = path.join(path.dirname(file), ".todo-" + id + ".tmp");
   // Equal basenames in one directory name one file, also under case-insensitive filesystems and Windows normalisation,
-  // as does a dangling link ending in this real directory, its text read as latin1 to keep the bytes. On Windows only,
-  // `::$DATA` streams and the candidate's 8.3 short names alias it too. Unchecked, such a target is written in place.
+  // as does a dangling link ending in this real directory (latin1 keeps its bytes), on Windows `::$DATA` streams, and
+  // the candidate's 8.3 short names while nothing holds the name `file` leads to. Unchecked, it is written in place.
   const win = path.sep === "\\";
-  const [dir, end] = linkEnd(Buffer.from(target).toString("latin1"));
-  const ends = [file, target, dir === attempt(() => realpathSync.native(path.dirname(target), "latin1")) ? end : file];
-  const names = ends.map((p) => path.basename(p).replace(win ? /(?:[. ]|::\$data)+$/i : /[. ]+$/, "").toLowerCase());
-  if (names.some((n) => n === path.basename(tmp).toLowerCase() || (win && /^to(do-.|[\da-f]{4})~\d+\.tmp$/.test(n)))) {
+  const [dir, end] = linkEnd(Buffer.from(file).toString("latin1"));
+  const here = dir !== undefined && dir === attempt(() => realpathSync.native(path.dirname(file), "latin1"));
+  const norm = (p: string) => path.basename(p).replace(win ? /(?:[. ]|::\$data)+$/i : /[. ]+$/, "").toLowerCase();
+  const short = win && here && !attempt(() => statSync(file)) && /^to(do-.|[\da-f]{4})~\d+\.tmp$/.test(norm(end));
+  if (short || (here ? [file, end] : [file]).some((p) => norm(p) === path.basename(tmp).toLowerCase())) {
     throw new Error(`temporary file name collides with ${path.resolve(file)}`);
   }
   // Exclusive; owner-only where POSIX mode bits apply. If it fails nothing was acquired, so a same-named file is kept.
@@ -103,7 +103,7 @@ export function save(file: string, data: TodoData, suffix: () => string = () => 
     fsyncSync(fd);
     open = false;
     closeSync(fd);
-    renameSync(tmp, target);
+    renameSync(tmp, file);
   } catch (err: unknown) {
     if (open) attempt(() => closeSync(fd));
     attempt(() => unlinkSync(tmp));
