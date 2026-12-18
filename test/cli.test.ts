@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type TaskContext } from "vitest";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,7 +26,12 @@ interface Fixture {
    * clock, any of them replaced by `overrides`, and returns its exit code and both outputs.
    */
   run(args: readonly string[], env?: CliIo["env"], overrides?: Partial<CliIo>, entry?: typeof main): Result;
-  /** Unregisters this fixture, then removes its directory; later calls do nothing. */
+  /** Throws a one-line refusal unless `dir` still names the directory this fixture acquired. */
+  verify(): void;
+  /**
+   * Unregisters this fixture, then removes its directory unless it is already gone; throws, removing nothing, when
+   * `verify` refuses it. Later calls do nothing.
+   */
   dispose(): void;
 }
 
@@ -34,25 +40,23 @@ const CHECKOUT = fs.realpathSync.native(fileURLToPath(new URL("..", import.meta.
 /** The device and inode of `s`, which name one directory whatever path reaches it. */
 const identity = (s: fs.BigIntStats): string => `${s.dev}:${s.ino}`;
 
-/** A checkout directory as the walk read it: its path, its device and inode, and its entries. */
-interface CheckoutDirectory { readonly dir: string; readonly id: string; readonly entries: readonly fs.Dirent[] }
-
 /**
- * Yields `dir` (by default the checkout root) and every directory below it, `.git`, `node_modules` and `dist`
- * included, each before its children. Skips a descendant that vanishes during the walk. Throws a one-line refusal
- * naming the temp directory `base` when a directory cannot be read for lack of permission, and rethrows any other
- * error.
+ * Yields the stats of `dir` (by default the checkout root) and of every directory below it, `.git`, `node_modules`
+ * and `dist` included, each before its children. Skips a descendant that vanishes during the walk. Throws a one-line
+ * refusal naming the temp directory `base` when a directory cannot be read for lack of permission, and rethrows any
+ * other error.
  */
-function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<CheckoutDirectory, void, undefined> {
-  let id: string;
+function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<fs.BigIntStats, void, undefined> {
+  let stats: fs.BigIntStats;
   let entries: fs.Dirent[];
   try {
-    id = identity(fs.lstatSync(dir, { bigint: true }));
+    stats = fs.lstatSync(dir, { bigint: true });
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (e) {
     const code = e instanceof Error && "code" in e ? e.code : undefined;
-    // A build or test run elsewhere can delete a directory mid-walk; one that no longer exists cannot be the temp
-    // directory, one of its ancestors or the place its writes land.
+    // A descendant whose path vanished mid-walk, as when a build elsewhere deletes it, is skipped. That shows only the
+    // path is gone, not the directory behind it; on Linux, the mount checks consider separately the mount locations
+    // the walk cannot see.
     if (dir !== CHECKOUT && (code === "ENOENT" || code === "ENOTDIR")) return;
     // Confinement cannot be proven for a subtree the test user cannot read, so the check fails closed.
     if (code === "EACCES" || code === "EPERM") {
@@ -63,28 +67,36 @@ function* checkoutDirectories(base: string, dir = CHECKOUT): Generator<CheckoutD
     }
     throw e;
   }
-  yield { dir, id, entries };
-  // Dirent.isDirectory() is false for a symlink, so the walk never follows a link and cannot cycle.
+  yield stats;
+  // Entries the listing reports as symlinks are skipped: Dirent.isDirectory() is false for them.
   for (const entry of entries) if (entry.isDirectory()) yield* checkoutDirectories(base, path.join(dir, entry.name));
 }
 
 /**
  * Reads every checkout directory once, refusing as `checkoutDirectories` does for the temp directory `base`, and
- * returns a test of whether the directory at a real path, or one of its ancestors, has the device and inode of the
- * checkout or of a directory in it. An error statting that path or an ancestor propagates.
+ * returns the devices those directories are on and a test of whether the directory at a real path, or one of its
+ * ancestors, has the device and inode of the checkout or of a directory in it. An error statting that path or an
+ * ancestor propagates.
  */
-function checkoutContains(base: string): (real: string) => boolean {
+function checkoutContains(base: string): { devices: ReadonlySet<bigint>; contains: (real: string) => boolean } {
   // Filesystem identity, not path text, decides containment: case rules differ per volume, so folding case would
   // equate distinct directories on a case-sensitive one, and symlinks, bind mounts or other views could expose the
   // checkout or any directory inside it under an outside path.
   const inside = new Set<string>();
-  for (const { id } of checkoutDirectories(base)) inside.add(id);
-  return (real) => {
-    // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
-    for (let ancestor = real; ; ancestor = path.dirname(ancestor)) {
-      if (inside.has(identity(fs.statSync(ancestor, { bigint: true })))) return true;
-      if (path.dirname(ancestor) === ancestor) return false;
-    }
+  const devices = new Set<bigint>();
+  for (const stats of checkoutDirectories(base)) {
+    inside.add(identity(stats));
+    devices.add(stats.dev);
+  }
+  return {
+    devices,
+    contains: (real) => {
+      // A real path holds no symlink or "..", so its lexical ancestors are its real ancestors.
+      for (let ancestor = real; ; ancestor = path.dirname(ancestor)) {
+        if (inside.has(identity(fs.statSync(ancestor, { bigint: true })))) return true;
+        if (path.dirname(ancestor) === ancestor) return false;
+      }
+    },
   };
 }
 
@@ -103,15 +115,34 @@ interface Mount {
 }
 
 /**
- * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN` escapes
- * (`\040` for a space) decoded in its paths, type and options. A read error, and a mount line without the filesystem
- * fields, propagate.
+ * Returns the text of the procfs file `file`, or undefined when reading it fails with ENOENT, EACCES or EPERM, as
+ * where procfs is not mounted or masks the file. Any other error propagates.
  */
-function linuxMounts(): Mount[] {
+function procText(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (e) {
+    const code = e instanceof Error && "code" in e ? e.code : undefined;
+    if (code === "ENOENT" || code === "EACCES" || code === "EPERM") return undefined;
+    throw e;
+  }
+}
+
+/**
+ * Returns every mount `/proc/self/mountinfo` lists, covered mounts included, with the kernel's octal `\NNN` escapes
+ * (`\040` for a space) decoded in its paths, type and options, or undefined when these mount records are unavailable:
+ * `procText` cannot read that file or the fdinfo of a descriptor naming the checkout. Any other error, and a mount
+ * line without the filesystem fields, propagate.
+ */
+function linuxMounts(): Mount[] | undefined {
   const decode = (field: string): string =>
     field.replace(/\\([0-7]{3})/g, (_escape: string, code: string) => String.fromCharCode(parseInt(code, 8)));
+  const text = procText("/proc/self/mountinfo");
+  // servingMount reads a descriptor's fdinfo too; the checkout's decides availability here, once, so a later failure
+  // to read one propagates.
+  if (text === undefined || withFdinfo(CHECKOUT, procText) === undefined) return undefined;
   const mounts: Mount[] = [];
-  for (const line of fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+  for (const line of text.split("\n")) {
     // Fields: mount id, parent id, major:minor, root, mount point, mount options, any optional fields, a lone "-",
     // then filesystem type, source and filesystem options. A "," inside an option is escaped, so a bare one separates.
     const fields = line.split(" ");
@@ -139,9 +170,22 @@ function linuxMounts(): Mount[] {
 const beneath = (inner: string, ancestor: string): boolean =>
   ancestor === "/" || inner === ancestor || inner.startsWith(`${ancestor}/`);
 
-// Linux's generic O_PATH, which fs.constants does not export; every architecture Node ships Linux builds for (x64,
-// arm64, armv7, ppc64le, s390x, riscv64, loong64) uses it.
+// Linux's asm-generic O_PATH value, which fs.constants does not export. An open with it names a directory without
+// read permission and without side effects, not even an overlay copy-up.
 const O_PATH = 0o10000000;
+
+/**
+ * Opens a descriptor naming the Linux directory at `real`, returns what `read` returns for the descriptor's
+ * `/proc/self/fdinfo` path, and closes it. An error opening `real`, a non-directory included, propagates.
+ */
+function withFdinfo<T>(real: string, read: (fdinfo: string) => T): T {
+  const fd = fs.openSync(real, O_PATH | fs.constants.O_DIRECTORY);
+  try {
+    return read(`/proc/self/fdinfo/${fd}`);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /**
  * Returns the mount in `mounts` that serves the Linux directory at the real path `real`, read from that mount rather
@@ -150,15 +194,7 @@ const O_PATH = 0o10000000;
  * reading `/proc` propagates. Only search permission on the path is needed, so a write-only directory qualifies.
  */
 function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; inner: string } {
-  // An O_PATH open only names the directory: it needs no read permission, writes nothing, not even an overlay
-  // copy-up, and cannot block on a FIFO, which O_DIRECTORY refuses anyway.
-  const fd = fs.openSync(real, O_PATH | fs.constants.O_DIRECTORY);
-  let fdinfo: string;
-  try {
-    fdinfo = fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
-  } finally {
-    fs.closeSync(fd);
-  }
+  const fdinfo = withFdinfo(real, (file) => fs.readFileSync(file, "utf8"));
   const id = /^mnt_id:\s*(\d+)$/m.exec(fdinfo)?.[1];
   const mount = mounts.find((m) => m.id === id);
   if (id === undefined || mount === undefined) {
@@ -175,7 +211,7 @@ function servingMount(real: string, mounts: readonly Mount[]): { mount: Mount; i
  * Returns a test of whether the Linux directory at a real path has its place, the filesystem and the path within it
  * that the mount serving it shows, within the place of the checkout or of any mount inside the checkout, covered
  * mounts included. A bind alias of a checkout directory whose checkout path another mount covers is seen this way,
- * though neither identity nor the probe can see it. An error opening a path or reading `/proc` propagates.
+ * though identity cannot see it. An error opening a path or reading `/proc` propagates.
  */
 function checkoutPlaces(mounts: readonly Mount[]): (real: string) => boolean {
   const own = servingMount(CHECKOUT, mounts);
@@ -192,7 +228,7 @@ function checkoutPlaces(mounts: readonly Mount[]): (real: string) => boolean {
 /**
  * Returns the directories an overlay mount writes into, as the text it was mounted with: the values of its
  * `upperdir=` and `workdir=` options, with overlayfs's own escaping removed, under which a backslash keeps the
- * character after it. A read-only overlay has neither.
+ * character after it. Returns no entries when neither option is present.
  */
 function overlayLayers(mount: Mount): { kind: string; given: string }[] {
   const layers: { kind: string; given: string }[] = [];
@@ -219,28 +255,52 @@ function visibleRealPath(given: string): string | undefined {
   }
 }
 
+// Linux filesystem types, as statfs reports them, that keep writes on the filesystem itself, where identity and
+// placement can judge them: ext2/3/4, xfs, btrfs, tmpfs, ramfs, zfs, f2fs, bcachefs, jfs, reiserfs, nilfs2,
+// vfat/msdos, exfat, ntfs3 and hfsplus. Any other, such as FUSE, NFS, SMB, 9p or Ceph, can write to a backing store
+// that no write-free check can locate.
+const SELF_CONTAINED = new Set([
+  0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x858458F6, 0x2FC12FC1, 0xF2F52010, 0xCA451A4E, 0x3153464A, 0x52654973,
+  0x3434, 0x4D44, 0x2011BAB0, 0x7366746E, 0x482B,
+]);
+const OVERLAY = 0x794C7630;
+
 /**
- * Throws a one-line refusal naming the temp directory `base` when an overlay serving the Linux directory at its real
- * path `real` writes into a directory `inside` places in the checkout: the deepest existing directory on the path its
- * writes take below the overlay's upper directory, or its work directory, each resolved from the text the overlay was
- * mounted with, and in turn those of any overlay serving such a directory. It writes nothing. An upper or work
- * directory this process cannot see, as one of another mount namespace or one a later mount covers, is judged by the
- * deepest existing directory on the path its text names, without following an overlay serving that directory, and a
- * relative one is refused. An error reading `/proc` or resolving a directory otherwise propagates.
+ * Throws a one-line refusal naming the temp directory `base` when a directory its writes reach, from its real path
+ * `real` on, lies neither on a filesystem type in `SELF_CONTAINED` nor on an overlay the mount records `mounts`
+ * describe, or when such an overlay writes into a directory `inside` places in the checkout: the deepest existing
+ * directory on the path its writes take below the overlay's upper directory, or its work directory, each resolved
+ * from the text the overlay was mounted with. Each such directory is reached in turn. It writes nothing. An upper or
+ * work directory this process cannot see, as one of another mount namespace or one a later mount covers, is judged by
+ * the deepest existing directory on the path its text names and not reached further, and a relative one is refused.
+ * An error reading a filesystem type or `/proc`, or resolving a directory otherwise, propagates.
  */
-function checkOverlayBacking(
+function checkBacking(
   base: string,
   real: string,
-  mounts: readonly Mount[],
+  mounts: readonly Mount[] | undefined,
   inside: (real: string) => boolean,
 ): void {
-  // Each existing directory the temp directory's writes reach, with the path below it they land at. A mount already
-  // followed for the same directory and remainder is skipped, so the walk ends.
+  // Each existing directory the temp directory's writes reach, with the path below it they land at. A mount is
+  // followed at most once per mount id, directory and remainder.
   const reached = [{ dir: real, below: "" }];
   const followed = new Set<string>();
   for (let next = reached.pop(); next !== undefined; next = reached.pop()) {
+    // Read as a bigint cut to 32 bits: a 32-bit build sign-extends a magic above 0x7FFFFFFF, such as btrfs's.
+    const type = Number(BigInt.asUintN(32, fs.statfsSync(next.dir, { bigint: true }).type));
+    if (SELF_CONTAINED.has(type)) continue;
+    if (type !== OVERLAY || mounts === undefined) {
+      const why = type === OVERLAY
+        ? "an overlay whose layers only the mount records name, and they cannot be read"
+        : "which can store them in a place no write-free check can locate";
+      throw new Error(
+        `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: its writes reach ${next.dir}, on ` +
+          `filesystem type 0x${type.toString(16)}, ${why}; set TMPDIR to a directory on a local filesystem outside ` +
+          "the checkout",
+      );
+    }
     const { mount, inner } = servingMount(next.dir, mounts);
-    const key = `${mount.id}\n${next.dir}\n${next.below}`;
+    const key = JSON.stringify([mount.id, next.dir, next.below]);
     if (mount.type !== "overlay" || followed.has(key)) continue;
     followed.add(key);
     for (const { kind, given } of overlayLayers(mount)) {
@@ -279,71 +339,93 @@ function checkOverlayBacking(
 }
 
 /**
- * Returns the real path of the directory `fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"))` allocates in, so
- * fixtures are allocated in and removed from the directory checked here rather than a later reading of `os.tmpdir()`.
- * Throws when `os.tmpdir()` or that directory is not absolute, when its real path contains CR or LF, when a checkout
- * directory cannot be read, on Linux when `/proc` cannot be read or names a relative overlay layer, or when a
- * containment check fails. All but the probe write nothing and run first:
- * - placement, on Linux: the directory's place, read from the mount serving it, lies within the checkout's place or
- *   that of any mount inside the checkout, covered mounts included, as through a bind mount of a checkout directory
- *   whose checkout path another mount covers;
- * - identity: the directory or an ancestor has the device and inode of the checkout or of a directory in it, as
- *   through a symlink or a bind mount;
- * - overlay backing, on Linux: a directory an overlay serving it writes into fails placement or identity, even where
- *   another mount covers that directory or its layer path;
- * - probe: a directory created there appears inside the checkout, as through a view whose writes land there under a
- *   device of its own that the kernel does not report, such as a FUSE or network filesystem; only for such a view,
- *   and off Linux for any view beyond symlinks and identity, can the probe's one empty directory land in the
- *   checkout before the refusal. The probe is removed whatever the outcome.
+ * Returns the real path of the directory `fs.mkdtempSync(path.join(os.tmpdir(), "todo-test-"))` allocates in, and the
+ * identity that directory had when the path was resolved, so fixtures are allocated in and removed from the directory
+ * checked here rather than a later reading of `os.tmpdir()`. Throws when `os.tmpdir()` or that directory is not
+ * absolute, when a checkout directory cannot be read, when the backing of the directory's writes cannot be resolved,
+ * when a containment check fails, or when that directory is no longer at that path once the checks end. Its checks
+ * write nothing:
+ * - identity, on every OS: the directory or an ancestor has the device and inode of the checkout or of a directory in
+ *   it, as through a symlink or a bind mount;
+ * - on Linux, when the mount records are readable, placement: the directory's place, read from the mount serving it,
+ *   lies within the checkout's place or that of any mount inside the checkout, covered mounts included; and overlay
+ *   backing: a directory an overlay serving it writes into fails placement or identity;
+ * - on Linux, the filesystem type of each directory its writes reach: an overlay is followed through the mount
+ *   records and refused without them, and any type outside `SELF_CONTAINED` is refused.
+ * Off Linux, where no write-free check learns a view's backing, an alias beyond identity goes undetected, such as a
+ * network or FUSE view of the checkout. On Linux without the mount records, a directory on the device of any
+ * directory the checkout walk reached is refused, as a covered checkout directory bound there cannot be ruled out; an
+ * alias elsewhere of a filesystem mounted at a checkout path that another mount covers still goes undetected.
  */
-function tempParent(): string {
+function tempParent(): { dir: string; id: string } {
   const base = os.tmpdir();
   // path.join collapses ".." before any symlink is followed, so check the directory mkdtemp will actually use.
   const parent = path.dirname(path.join(base, "todo-test-"));
   if (!path.isAbsolute(base) || !path.isAbsolute(parent)) throw new Error(`temp directory is not absolute: ${base}`);
   const real = fs.realpathSync.native(parent);
-  if (/[\r\n]/.test(real)) {
-    throw new Error(
-      `temp directory ${JSON.stringify(real)} contains a line break: the store and Node diagnostics carry the ` +
-        "fixture path, so the one-line diagnostic checks could not tell it from a second line",
-    );
-  }
-  const identified = checkoutContains(base);
+  const held = fs.lstatSync(real, { bigint: true });
+  const { devices, contains: identified } = checkoutContains(base);
   const linux = process.platform === "linux";
-  const mounts = linux ? linuxMounts() : [];
-  const placed = linux ? checkoutPlaces(mounts) : (): boolean => false;
+  const mounts = linux ? linuxMounts() : undefined;
+  const placed = mounts === undefined ? (): boolean => false : checkoutPlaces(mounts);
   const inside = (dir: string): boolean => placed(dir) || identified(dir);
   if (inside(real)) throw new Error(`temp directory is inside the checkout ${CHECKOUT}: ${base}`);
-  if (linux) checkOverlayBacking(base, real, mounts, inside);
-  const probe = fs.mkdtempSync(path.join(real, "todo-probe-"));
-  try {
-    const name = path.basename(probe);
-    for (const { dir, entries } of checkoutDirectories(base)) {
-      if (entries.some((entry) => entry.name === name)) {
-        throw new Error(
-          `temp directory is inside the checkout ${CHECKOUT}: a directory created in ${base} appeared as ` +
-            path.join(dir, name),
-        );
-      }
-    }
-  } finally {
-    fs.rmSync(probe, { recursive: true, force: true });
+  if (linux && mounts === undefined && devices.has(held.dev)) {
+    throw new Error(
+      `cannot confirm temp directory ${base} is outside the checkout ${CHECKOUT}: without readable mount records, a ` +
+        "directory on a filesystem of the checkout cannot be shown to be outside it; set TMPDIR to a directory on " +
+        "another local filesystem or make /proc/self/mountinfo and /proc/self/fdinfo readable",
+    );
   }
-  return real;
+  if (linux) checkBacking(base, real, mounts, inside);
+  const current = lstatAt(real);
+  if (current === undefined || identity(current) !== identity(held)) {
+    throw new Error(`temp directory ${base} was replaced while it was checked; refusing to allocate in it`);
+  }
+  return { dir: real, id: identity(held) };
 }
 
 // Evaluated once, at collection: a throw fails the file before any hook or test runs, and every fixture is allocated
-// in this validated directory rather than in a fresh reading of os.tmpdir().
-const TEMP_PARENT = tempParent();
+// in this validated directory rather than in a fresh reading of os.tmpdir(). Its identity, the one the checks judged,
+// is compared before each allocation, so a directory put at that path afterwards receives no fixture.
+const { dir: TEMP_PARENT, id: TEMP_PARENT_ID } = tempParent();
+
+/** The stats of `p` itself, never of a symlink's target, or undefined when nothing is reachable at `p`. */
+function lstatAt(p: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(p, { bigint: true });
+  } catch (e) {
+    const code = e instanceof Error && "code" in e ? e.code : undefined;
+    // ENOTDIR: an ancestor is no longer a directory, so nothing is reachable at p either.
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw e;
+  }
+}
 
 // Each running test's fixture, keyed by the test's own task, so a body uses and teardown removes only that test's
 // directory however many tests overlap.
 const fixtures = new Map<TaskContext["task"], Fixture>();
 
-/** Creates a fresh directory in `TEMP_PARENT`, then registers its fixture under `task`. */
 function acquire(task: TaskContext["task"]): void {
+  const parent = lstatAt(TEMP_PARENT);
+  if (parent === undefined || identity(parent) !== TEMP_PARENT_ID) {
+    throw new Error(
+      `temp directory ${JSON.stringify(TEMP_PARENT)} was replaced after it was checked; refusing to allocate in it`,
+    );
+  }
   // Allocated before registration, so an entry exists only for a directory this test actually acquired.
   const dir = fs.mkdtempSync(path.join(TEMP_PARENT, "todo-test-"));
+  const made = fs.lstatSync(dir, { bigint: true });
+  const uid = process.getuid?.();
+  const owned = uid === undefined || (Number(made.uid) === uid && (Number(made.mode) & 0o077) === 0);
+  // Every fixture file's access-controlled parent is this private directory, rechecked by verify() before each change;
+  // Node lacks openat-style removal: anyone allowed to rename entries in TEMP_PARENT can swap it between check and use.
+  if (!made.isDirectory() || !owned) {
+    throw new Error(
+      `temp directory ${JSON.stringify(dir)} is not a directory private to this user; refusing to use it as a fixture`,
+    );
+  }
+  const acquired = identity(made);
   const file = path.join(dir, "tasks.json");
   let disposed = false;
   const fx: Fixture = {
@@ -363,12 +445,21 @@ function acquire(task: TaskContext["task"]): void {
       const code = entry(args, io);
       return { code, stdout: out.join(""), stderr: err.join("") };
     },
+    verify: () => {
+      const found = lstatAt(dir);
+      if (found === undefined || !found.isDirectory() || identity(found) !== acquired) {
+        const what = found === undefined ? "gone" : "no longer the directory this test acquired";
+        throw new Error(`fixture directory ${JSON.stringify(dir)} is ${what}; refusing to use it`);
+      }
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;
       // Only this fixture's own entry is dropped, never a newer one under the same task, and before the removal, so
       // no lookup can return a directory that is already gone.
       if (fixtures.get(task) === fx) fixtures.delete(task);
+      if (lstatAt(dir) === undefined) return;
+      fx.verify();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -377,12 +468,14 @@ function acquire(task: TaskContext["task"]): void {
 
 /**
  * Returns the fixture `beforeEach` acquired for the calling test, named by its task or, for an it.each row, by its
- * full title. Throws when that test acquired none, or when the title matches no registered test or several.
+ * full title. Throws when that test acquired none, when the title matches no registered test or several, or when
+ * `verify` refuses the fixture's directory.
  */
 function fixture(of: TaskContext["task"] | string): Fixture {
   if (typeof of !== "string") {
     const own = fixtures.get(of);
     if (own === undefined) throw new Error(`test "${of.name}" acquired no fixture`);
+    own.verify();
     return own;
   }
   // Vitest 2.1.9 calls an it.each callback with its row only, never the test context, and the invalid-id cases must
@@ -392,10 +485,10 @@ function fixture(of: TaskContext["task"] | string): Fixture {
   if (named.length !== 1 || only === undefined) {
     throw new Error(`expected one test titled ${JSON.stringify(of)} with a fixture, found ${named.length}`);
   }
+  only[1].verify();
   return only[1];
 }
 
-// Each test acquires its own fixture under its own task, so overlapping tests never share one.
 beforeEach(({ task }) => {
   acquire(task);
 });
@@ -438,50 +531,122 @@ const expectNativeError = (r: Result, code: string): void => expectErrorLine(r, 
 
 const failure = (stderr: string): Result => ({ code: 1, stdout: "", stderr });
 const success = (stdout: string): Result => ({ code: 0, stdout, stderr: "" });
+/** The path `p` as main's diagnostics show it: each CR as `\r` and each LF as `\n`. */
+const diagnosticPath = (p: string): string => p.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
 
 type Store = typeof import("../src/store.js");
 /** One call through the store seam: the export's name and the arguments it received. */
 type StoreCall = { [K in keyof Store]: [K, Parameters<Store[K]>] }[keyof Store];
 
+/** The process state, spies and module registry an importing test changes, and the one restore that undoes them. */
+interface ImportScope {
+  /** True once `restore` has run: a continuation that resumes afterwards must return without acting. */
+  readonly restored: boolean;
+  /** Registers `spy` to be restored with the rest, and returns it. */
+  track<T extends { mockRestore(): void }>(spy: T): T;
+  /**
+   * Restores each tracked spy, `process.argv`, `TODO_FILE` and `process.exitCode` as saved, replaces the store seam
+   * with a registration that refuses every later import of `../src/store.js` until the next `importCli` registers its
+   * own, and resets the module registry; later calls do nothing. Every step runs even when an earlier one throws, so
+   * one failure cannot leak what the others put back, and the first failure is rethrown afterwards.
+   */
+  restore(): void;
+}
+
 /**
- * Evaluates a fresh `../src/cli.js` whose `./store.js` records every call to its four exports in `calls` as
- * `[name, args]`, then delegates to the function of that name `replace(real)` supplies, else to the real export. The
- * mock is unregistered once the import settles, so only this evaluation sees it; the caller calls `vi.resetModules()`
- * in its own `finally`, so no later import reuses these modules. Rejects with whatever the import throws.
+ * Saves `process.argv`, `TODO_FILE` and `process.exitCode`, and registers the scope's restore with `onFinished`, so
+ * call it before changing any of them. Vitest runs that callback after `afterEach` even for a test it timed out, whose
+ * pending `finally` may run late or never; the caller's own `finally` calls the same restore. An evaluation of that
+ * test that resumes afterwards reaches neither the real store nor a later test's seam.
+ */
+function importScope(onFinished: TaskContext["onTestFinished"]): ImportScope {
+  const argv = process.argv;
+  const todoFile = process.env.TODO_FILE;
+  const exitCode = process.exitCode;
+  const spies: { mockRestore(): void }[] = [];
+  let restored = false;
+  const restore = (): void => {
+    if (restored) return;
+    restored = true;
+    const errors: unknown[] = [];
+    for (const step of [
+      ...spies.map((spy) => () => { spy.mockRestore(); }),
+      () => { process.argv = argv; },
+      () => { if (todoFile === undefined) delete process.env.TODO_FILE; else process.env.TODO_FILE = todoFile; },
+      () => { process.exitCode = exitCode; },
+      () => { vi.doMock("../src/store.js", () => { throw new Error("store imported after its test finished"); }); },
+      () => { vi.resetModules(); },
+    ]) {
+      try {
+        step();
+      } catch (err: unknown) {
+        errors.push(err);
+      }
+    }
+    if (errors.length > 0) throw errors[0];
+  };
+  onFinished(restore);
+  return {
+    get restored() { return restored; },
+    track: (spy) => { spies.push(spy); return spy; },
+    restore,
+  };
+}
+
+/** The scope of the `importCli` evaluation whose code is running; undefined outside every evaluation. */
+const evaluating = new AsyncLocalStorage<ImportScope>();
+
+/**
+ * Evaluates a fresh `../src/cli.js`, bound to `scope`, whose `./store.js` records every call to its four exports in
+ * `calls` as `[name, args]`, then delegates to the function of that name `replace(real)` supplies, else to the real
+ * export. `vi.doMock` registers this seam in the module registry the whole file shares, not for one evaluation: it
+ * serves every import of the store until the next `importCli` replaces it, or `scope.restore()` replaces it with a
+ * refusing registration and resets the module cache. Its callers run sequentially. The seam refuses every call,
+ * recording none, once `scope` is restored or when it comes from another scope's evaluation; calls from the test body,
+ * outside any evaluation, are served while `scope` is live. A factory that settles late therefore rejects instead of
+ * caching its seam over a later test's, and a stale evaluation's guard cannot dispatch. Rejects with whatever the
+ * import throws.
  */
 async function importCli(
+  scope: ImportScope,
   calls: StoreCall[],
   replace?: (real: Store) => Partial<Store>,
 ): Promise<typeof import("../src/cli.js")> {
   vi.resetModules();
   vi.doMock("../src/store.js", async (importOriginal) => {
+    const live = (): void => {
+      if (scope.restored) throw new Error("store seam used after its test finished");
+      const caller = evaluating.getStore();
+      if (caller !== undefined && caller !== scope) throw new Error("store seam used by another test's evaluation");
+    };
     const real = await importOriginal<Store>();
+    live();
     const custom = replace?.(real) ?? {};
+    const record = (call: StoreCall): void => {
+      live();
+      calls.push(call);
+    };
     const seam: Store = {
       resolveStorePath: (...args) => {
-        calls.push(["resolveStorePath", args]);
+        record(["resolveStorePath", args]);
         return (custom.resolveStorePath ?? real.resolveStorePath)(...args);
       },
       load: (...args) => {
-        calls.push(["load", args]);
+        record(["load", args]);
         return (custom.load ?? real.load)(...args);
       },
       save: (...args) => {
-        calls.push(["save", args]);
+        record(["save", args]);
         (custom.save ?? real.save)(...args);
       },
       canonicalPath: (...args) => {
-        calls.push(["canonicalPath", args]);
+        record(["canonicalPath", args]);
         return (custom.canonicalPath ?? real.canonicalPath)(...args);
       },
     };
     return seam;
   });
-  try {
-    return await import("../src/cli.js");
-  } finally {
-    vi.doUnmock("../src/store.js");
-  }
+  return await evaluating.run(scope, () => import("../src/cli.js"));
 }
 
 describe("error and edge cases", () => {
@@ -563,7 +728,7 @@ describe("error and edge cases", () => {
     const before = bytes(file);
     for (const args of [["add", "x"], ["list"]]) {
       // The reason is V8's parser message, whose wording is not part of the contract.
-      expectErrorLine(run(args), `Error: cannot read ${path.resolve(file)}: `);
+      expectErrorLine(run(args), `Error: cannot read ${diagnosticPath(path.resolve(file))}: `);
       expect(bytes(file).equals(before)).toBe(true);
     }
   });
@@ -572,7 +737,9 @@ describe("error and edge cases", () => {
     const { file, run } = fixture(task);
     fs.writeFileSync(file, "{\"nextId\":\"1\",\"tasks\":[]}");
     const before = bytes(file);
-    const expected = failure(`Error: cannot read ${path.resolve(file)}: nextId must be a positive integer\n`);
+    const expected = failure(
+      `Error: cannot read ${diagnosticPath(path.resolve(file))}: nextId must be a positive integer\n`,
+    );
     for (const args of [["add", "x"], ["list"]]) {
       expect(run(args)).toEqual(expected);
       expect(bytes(file).equals(before)).toBe(true);
@@ -604,13 +771,24 @@ describe("error and edge cases", () => {
     const { file, run } = fx;
     fs.writeFileSync(file, SEED);
     const before = bytes(file);
-    const mode = fs.statSync(file).mode & 0o777;
+    // Both mode changes go through a descriptor of the file checked below, so no other file put at this path gets them.
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     let r: Result | undefined;
     try {
-      fs.chmodSync(file, 0o000);
-      if (!readable(file)) r = run(["list"]);
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (identity(opened) !== identity(fs.lstatSync(file, { bigint: true }))) {
+        throw new Error(`${JSON.stringify(file)} was replaced while it was opened; refusing to change its mode`);
+      }
+      fx.verify();
+      const mode = Number(opened.mode) & 0o777;
+      fs.fchmodSync(fd, 0o000);
+      try {
+        if (!readable(file)) r = run(["list"]);
+      } finally {
+        fs.fchmodSync(fd, mode);
+      }
     } finally {
-      fs.chmodSync(file, mode);
+      fs.closeSync(fd);
     }
     if (r === undefined) {
       // Mode bits cannot deny this read (Windows, root, or an ACL bypass); the missing-directory and
@@ -625,19 +803,21 @@ describe("error and edge cases", () => {
   });
 
   // Sequential: its store seam mocks and resets Vitest's module registry, which the whole file shares.
-  it.sequential("a failed save after a successful load is reported and changes nothing", async ({ task }) => {
-    const { dir, run } = fixture(task);
+  it.sequential("a failed save after a successful load is reported and changes nothing", async (ctx) => {
+    const { dir, run } = fixture(ctx.task);
     // Named like the temporary file the fixed suffix below derives, so the real save refuses the target at its
     // collision check, before it creates or writes anything and whatever the OS permissions allow.
     const file = path.join(dir, ".todo-0123456789ab.tmp");
     fs.writeFileSync(file, SEED);
     const before = bytes(file);
     const calls: StoreCall[] = [];
+    const scope = importScope(ctx.onTestFinished);
     try {
-      const cli = await importCli(calls, (real) => ({
+      const cli = await importCli(scope, calls, (real) => ({
         save: (f, data) => { real.save(f, data, () => "0123456789ab"); },
       }));
-      const expected = failure(`Error: temporary file name collides with ${path.resolve(file)}\n`);
+      if (scope.restored) return;
+      const expected = failure(`Error: temporary file name collides with ${diagnosticPath(path.resolve(file))}\n`);
       // Each one changes the seeded data, so each reaches save after a successful load.
       for (const args of [["add", "x"], ["done", "2"], ["remove", "2"]]) {
         calls.length = 0;
@@ -647,7 +827,7 @@ describe("error and edge cases", () => {
         expect(calls.map(([name]) => name)).toEqual(["resolveStorePath", "load", "save"]);
       }
     } finally {
-      vi.resetModules();
+      scope.restore();
     }
   });
 
@@ -656,7 +836,7 @@ describe("error and edge cases", () => {
     fs.writeFileSync(file, "{not json");
     const before = bytes(file);
     for (const args of [["add", ""], ["done", "abc"]]) {
-      expectErrorLine(run(args), `Error: cannot read ${path.resolve(file)}: `);
+      expectErrorLine(run(args), `Error: cannot read ${diagnosticPath(path.resolve(file))}: `);
       expect(bytes(file).equals(before)).toBe(true);
     }
     const missing = path.join(dir, "missing");
@@ -676,8 +856,8 @@ describe("error and edge cases", () => {
 describe("help and dispatch", () => {
   it("--help, --help add and no command print usage", ({ task }) => {
     const { dir, file, run } = fixture(task);
-    // Every store access in main starts with io.cwd() and resolves TODO_FILE from io.env, so a seam recording both,
-    // and the clock, shows whether a run resolved, loaded or saved the store, even when a read leaves no artifact.
+    // main's normal store-setup path reads the clock, io.cwd() and io.env, so a seam recording all three catches entry
+    // into that path even when a read leaves no file.
     const accessed: string[] = [];
     const env = new Proxy<Record<string, string | undefined>>({ TODO_FILE: file }, {
       get: (target, key) => {
@@ -808,7 +988,7 @@ describe("success output", () => {
   });
 
   it("a confirmation follows the save, and its failure escapes unreported", ({ task }) => {
-    const { file, run } = fixture(task);
+    const { file, run, verify } = fixture(task);
     const seeded = "2026-01-01T00:00:00.000Z";
     const cases: { seed?: string; args: string[]; line: string; state: ReturnType<typeof load> }[] = [
       {
@@ -836,6 +1016,7 @@ describe("success output", () => {
       },
     ];
     for (const { seed, args, line, state } of cases) {
+      verify();
       if (seed === undefined) fs.rmSync(file, { force: true });
       else fs.writeFileSync(file, seed);
       const sentinel = new Error("confirmation not delivered");
@@ -884,7 +1065,6 @@ describe("defaults and injection", () => {
 
   it("keeps a multi-line title on one list line", ({ task }) => {
     const { file, run } = fixture(task);
-    // The add confirmation prints the title as stored; only list lines render line breaks as spaces.
     expect(run(["add", "Buy\nmilk"])).toEqual(success("Added task 1: Buy\nmilk\n"));
     expect(load(file).tasks[0]?.title).toBe("Buy\nmilk");
     expect(run(["list"])).toEqual(success("[ ] 1 Buy milk\n"));
@@ -894,10 +1074,10 @@ describe("defaults and injection", () => {
 describe("error translation", () => {
   const thrown: [string, () => unknown, string][] = [
     ["an Error", () => new Error("uv_cwd"), "uv_cwd"],
+    ["an Error with a line break", () => new Error("a\r\nb"), "a\\r\\nb"],
     ["a string", () => "boom", "boom"],
     ["a null-prototype object", () => Object.create(null) as unknown, "unknown error"],
   ];
-  // As for the invalid ids, the template yields each row's own title for its fixture.
   const thrownTitle = "a working-directory failure that throws %s becomes one diagnostic";
   it.each(thrown)(thrownTitle, (label, make, text) => {
     const { dir, run } = fixture(thrownTitle.replace("%s", () => label));
@@ -905,74 +1085,129 @@ describe("error translation", () => {
     expect(fs.readdirSync(dir)).toEqual([]);
   });
 
-  it("a failing clock is not reported as a command or storage failure", ({ task }) => {
-    const { dir, run } = fixture(task);
-    expect(() => run(["list"], undefined, { now: () => new Date(Number.NaN) })).toThrow(RangeError);
-    expect(fs.readdirSync(dir)).toEqual([]);
+  it("a failing clock becomes one diagnostic and leaves the store untouched", ({ task }) => {
+    const { dir, file, run } = fixture(task);
+    fs.writeFileSync(file, SEED);
+    const before = bytes(file);
+    const reached: string[] = [];
+    const cwd = (): string => {
+      reached.push("cwd");
+      return dir;
+    };
+    const unavailable = (): Date => { throw new Error("clock unavailable"); };
+    for (const args of [["list"], ["add", "x"]]) {
+      expect(run(args, undefined, { cwd, now: unavailable })).toEqual(failure("Error: clock unavailable\n"));
+      // An invalid date's toISOString() throws a RangeError whose wording is V8's.
+      expectErrorLine(run(args, undefined, { cwd, now: () => new Date(Number.NaN) }), "Error: ");
+      expect(bytes(file).equals(before)).toBe(true);
+    }
+    expect(reached).toEqual([]);
+  });
+
+  it("a corrupt file's parser message stays on one line", ({ task }) => {
+    const { file, run } = fixture(task);
+    expect(run(["add", "Buy milk"]).code).toBe(0);
+    const trailingComma = fs.readFileSync(file, "utf8").replace("\n  ]", ",\n  ]");
+    // V8 quotes the source around the error position, so each seed puts a line break into the parser's message.
+    const seeds: [string, string][] = [
+      ["{\"a\":\n x}", "\\n"],
+      [trailingComma, "\\n"],
+      ["x\rAll 3 tasks OK.", "\\r"],
+      [trailingComma.replace(/\n/g, "\r\n"), "\\r\\n"],
+    ];
+    const prefix = `Error: cannot read ${diagnosticPath(path.resolve(file))}: `;
+    for (const [seed, shown] of seeds) {
+      fs.writeFileSync(file, seed);
+      const before = bytes(file);
+      const r = run(["list"]);
+      expectErrorLine(r, prefix);
+      expect(r.stderr.slice(prefix.length)).toContain(shown);
+      expect(bytes(file).equals(before)).toBe(true);
+    }
   });
 });
 
 // Sequential: these tests set process.argv, env and exitCode, spy on the process streams and reset the module registry.
 describe.sequential("import contract", () => {
-  /**
-   * Imports a fresh `../src/cli.js` through the recording store seam while `process.argv` is `argv`, `TODO_FILE` names
-   * `<dir>/tasks.json`, `process.exitCode` holds a nonzero sentinel and both standard streams are spied on, then
-   * asserts that the import created no task file, wrote to neither stream, kept the sentinel and made exactly the
-   * store calls `expected`. Restores each spy, the process state and the module registry even when an earlier step
-   * throws.
-   */
-  async function expectInertImport(dir: string, argv: string[], expected: StoreCall[]): Promise<void> {
-    const savedArgv = process.argv;
-    const savedTodoFile = process.env.TODO_FILE;
-    const savedExitCode = process.exitCode;
+  async function expectInertImport(
+    onFinished: TaskContext["onTestFinished"],
+    dir: string,
+    argv: string[],
+    expected: StoreCall[],
+    replace?: (real: Store) => Partial<Store>,
+  ): Promise<void> {
     const target = path.join(dir, "tasks.json");
     const calls: StoreCall[] = [];
+    const scope = importScope(onFinished);
     try {
       // Nonzero, so a guard that assigns process.exitCode without dispatching, even undefined or 0, changes it.
       process.exitCode = 7;
       process.argv = argv;
       process.env.TODO_FILE = target;
-      // Each spy is restored by the finally of the try entered as soon as it exists, so failing to install or restore
-      // the other one cannot leak it.
-      const out = vi.spyOn(process.stdout, "write");
-      try {
-        const err = vi.spyOn(process.stderr, "write");
-        try {
-          // A fresh evaluation runs the module's entry guard again under the argv set above.
-          await importCli(calls);
-          // Any dispatch would have printed, and a dispatched `add x` would also have created the target.
-          expect(fs.existsSync(target)).toBe(false);
-          expect(out).not.toHaveBeenCalled();
-          expect(err).not.toHaveBeenCalled();
-          expect(process.exitCode).toBe(7);
-          expect(calls).toEqual(expected);
-        } finally {
-          err.mockRestore();
-        }
-      } finally {
-        out.mockRestore();
-      }
+      const out = scope.track(vi.spyOn(process.stdout, "write"));
+      const err = scope.track(vi.spyOn(process.stderr, "write"));
+      // A fresh evaluation runs the module's entry guard again under the argv set above.
+      await importCli(scope, calls, replace);
+      if (scope.restored) return;
+      // Any dispatch would have printed, and a dispatched `add x` would also have created the target.
+      expect(fs.existsSync(target)).toBe(false);
+      expect(out).not.toHaveBeenCalled();
+      expect(err).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(7);
+      expect(calls).toEqual(expected);
     } finally {
-      process.argv = savedArgv;
-      if (savedTodoFile === undefined) delete process.env.TODO_FILE;
-      else process.env.TODO_FILE = savedTodoFile;
-      process.exitCode = savedExitCode;
-      vi.resetModules();
+      scope.restore();
     }
   }
 
-  it("a non-matching entry argument never dispatches", async ({ task }) => {
+  it("a non-matching entry argument never dispatches", async ({ task, onTestFinished }) => {
     const { dir } = fixture(task);
     const other = path.join(dir, "other.js");
-    // Only the guard's read-only canonicalisation of the entry argument and of the module's own path.
-    await expectInertImport(dir, [process.execPath, other, "add", "x"], [
+    await expectInertImport(onTestFinished, dir, [process.execPath, other, "add", "x"], [
       ["canonicalPath", [other]],
       ["canonicalPath", [fileURLToPath(new URL("../src/cli.ts", import.meta.url))]],
     ]);
   });
 
-  it("an absent entry argument never dispatches or canonicalises", async ({ task }) => {
+  it("an absent entry argument never dispatches or canonicalises", async ({ task, onTestFinished }) => {
     const { dir } = fixture(task);
-    await expectInertImport(dir, [process.execPath], []);
+    await expectInertImport(onTestFinished, dir, [process.execPath], []);
+  });
+
+  it("an entry argument whose canonicalisation throws never dispatches", async ({ task, onTestFinished }) => {
+    const { dir } = fixture(task);
+    // As canonicalPath's path.resolve fallback throws for a relative path when no working directory is available.
+    const uvCwd = new Error("ENOENT: no such file or directory, uv_cwd");
+    await expectInertImport(onTestFinished, dir, [process.execPath, "other.js", "add", "x"], [
+      ["canonicalPath", ["other.js"]],
+    ], () => ({ canonicalPath: () => { throw uvCwd; } }));
+  });
+
+  it("a matching entry argument dispatches and sets the exit code", async ({ task, onTestFinished }) => {
+    const { file } = fixture(task);
+    const self = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const scope = importScope(onTestFinished);
+    try {
+      process.exitCode = 7;
+      process.env.TODO_FILE = file;
+      const out = scope.track(vi.spyOn(process.stdout, "write")).mockImplementation(() => true);
+      const err = scope.track(vi.spyOn(process.stderr, "write")).mockImplementation(() => true);
+      process.argv = [process.execPath, self, "done", "abc"];
+      await importCli(scope, []);
+      if (scope.restored) return;
+      expect(process.exitCode).toBe(1);
+      expect(err.mock.calls).toEqual([["Error: id must be a positive integer\n"]]);
+      expect(out).not.toHaveBeenCalled();
+      expect(fs.existsSync(file)).toBe(false);
+      err.mockClear();
+      process.argv = [process.execPath, self, "--help"];
+      await importCli(scope, []);
+      if (scope.restored) return;
+      expect(process.exitCode).toBe(0);
+      expect(out.mock.calls).toEqual([[USAGE]]);
+      expect(err).not.toHaveBeenCalled();
+    } finally {
+      scope.restore();
+    }
   });
 });
