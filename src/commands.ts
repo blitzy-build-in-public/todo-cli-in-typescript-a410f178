@@ -2,7 +2,7 @@
  * else edits the file; `createdAt` is a UTC timestamp in the canonical form `toISOString()` generates. */
 export interface Task { id: number; title: string; done: boolean; createdAt: string }
 
-/** Task file. Allocation counter `nextId`: positive safe integer > all ids, exhausted at `Number.MAX_SAFE_INTEGER`. */
+/** Task file. Allocation counter `nextId`: positive safe integer \> all ids, exhausted at `Number.MAX_SAFE_INTEGER`. */
 export interface TodoData { nextId: number; tasks: Task[] }
 
 /** The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells
