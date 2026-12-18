@@ -2,7 +2,7 @@
  * edits the file; `createdAt` is an ISO 8601 UTC timestamp. */
 export interface Task { id: number; title: string; done: boolean; createdAt: string }
 
-/** The task file's contents. `nextId` is the next id to allocate and is greater than every stored task id. */
+/** Task file. `nextId` (allocation counter) exceeds all task ids; `Number.MAX_SAFE_INTEGER` means ids are exhausted. */
 export interface TodoData { nextId: number; tasks: Task[] }
 
 /** The outcome of a command. On success, `output` is the message without a trailing newline and `changed` tells

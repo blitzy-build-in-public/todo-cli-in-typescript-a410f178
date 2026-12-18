@@ -4,7 +4,7 @@ import { commands, type CommandResult, type Task, type TodoData } from "../src/c
 const NOW = "2026-12-16T21:31:00.000Z";
 
 /** Id arguments that `done` and `remove` must reject, each labelled for the test name. */
-const INVALID_IDS: [label: string, args: string[]][] = [
+const INVALID_IDS: readonly (readonly [label: string, args: readonly string[]])[] = [
   ["no id", []],
   ["abc", ["abc"]],
   ["1.5", ["1.5"]],
@@ -13,6 +13,8 @@ const INVALID_IDS: [label: string, args: string[]][] = [
   ["01", ["01"]],
   ["+1", ["+1"]],
   ["1e3", ["1e3"]],
+  ["leading space", [" 1"]],
+  ["trailing space", ["1 "]],
   ["two ids", ["1", "2"]],
   ["unsafe 9007199254740992", ["9007199254740992"]],
 ];
@@ -55,16 +57,16 @@ describe("add", () => {
     expect(kept.output).toBe("Added task 3: Buy  milk");
   });
 
-  it("assigns nextId as the id and increments nextId", () => {
-    const result = success(commands.add(fixture(), ["Water plants"], NOW));
-    expect(result.data.tasks.map((t) => t.id)).toEqual([1, 2, 3]);
-    expect(result.data.nextId).toBe(4);
-  });
-
-  it("creates an undone task stamped with now", () => {
-    const result = success(commands.add(fixture(), ["Water plants"], NOW));
-    expect(result.changed).toBe(true);
-    expect(result.data.tasks.at(-1)).toEqual(task(3, "Water plants", false, NOW));
+  it("assigns nextId as the id, appends an undone task stamped with now and increments nextId", () => {
+    expect(commands.add(fixture(), ["Water plants"], NOW)).toEqual({
+      ok: true,
+      data: {
+        nextId: 4,
+        tasks: [task(1, "Buy milk", true), task(2, "Call Sam", false), task(3, "Water plants", false, NOW)],
+      },
+      changed: true,
+      output: "Added task 3: Water plants",
+    });
   });
 
   it("never reuses the id of a removed highest-id task", () => {
@@ -85,7 +87,12 @@ describe("add", () => {
 
   it("allocates the last safe id and then reports exhaustion", () => {
     const last = success(commands.add(frozen({ nextId: 9007199254740990, tasks: [] }), ["Last"], NOW));
-    expect(last.data).toEqual({ nextId: 9007199254740991, tasks: [task(9007199254740990, "Last", false, NOW)] });
+    expect(last).toEqual({
+      ok: true,
+      data: { nextId: 9007199254740991, tasks: [task(9007199254740990, "Last", false, NOW)] },
+      changed: true,
+      output: "Added task 9007199254740990: Last",
+    });
 
     expect(commands.add(frozen(last.data), ["One more"], NOW)).toEqual({
       ok: false,
@@ -101,26 +108,40 @@ describe("add", () => {
 
 describe("list", () => {
   it("prints tasks in ascending id order", () => {
-    const data = frozen({
-      nextId: 4,
-      tasks: [task(3, "Water plants", false), task(1, "Buy milk", false), task(2, "Call Sam", true)],
+    const expected: TodoData = {
+      nextId: 11,
+      tasks: [task(10, "Buy milk", false), task(2, "Water plants", false), task(3, "Call Sam", true)],
+    };
+    const data = frozen(structuredClone(expected));
+    expect(commands.list(data, [], NOW)).toEqual({
+      ok: true,
+      data: expected,
+      changed: false,
+      output: "[ ] 2 Water plants\n[x] 3 Call Sam\n[ ] 10 Buy milk",
     });
-    const result = success(commands.list(data, [], NOW));
-    expect(result.output).toBe("[ ] 1 Buy milk\n[x] 2 Call Sam\n[ ] 3 Water plants");
-    expect(data.tasks.map((t) => t.id)).toEqual([3, 1, 2]);
+    expect(data.tasks.map((t) => t.id)).toEqual([10, 2, 3]);
   });
 
   it("prints No tasks. when there are none", () => {
-    const result = success(commands.list(frozen({ nextId: 1, tasks: [] }), [], NOW));
-    expect(result.output).toBe("No tasks.");
+    const data = frozen({ nextId: 4, tasks: [] });
+    expect(commands.list(data, [], NOW)).toEqual({
+      ok: true,
+      data: { nextId: 4, tasks: [] },
+      changed: false,
+      output: "No tasks.",
+    });
   });
 
   it("renders line breaks in titles as single spaces", () => {
-    const titles = ["Buy\r\nmilk", "a\rb", "c\nd"];
-    const data = frozen({ nextId: 4, tasks: titles.map((title, i) => task(i + 1, title, false)) });
-    const result = success(commands.list(data, [], NOW));
-    expect(result.output).toBe("[ ] 1 Buy milk\n[ ] 2 a b\n[ ] 3 c d");
-    expect(result.data.tasks.map((t) => t.title)).toEqual(titles);
+    const titles = ["Buy\r\nmilk\r\nnow", "a\rb\rc", "c\nd\ne", "x\n\ny", "Call  Sam", "Pay\tbills"];
+    const expected: TodoData = { nextId: 7, tasks: titles.map((title, i) => task(i + 1, title, false)) };
+    const data = frozen(structuredClone(expected));
+    expect(commands.list(data, [], NOW)).toEqual({
+      ok: true,
+      data: expected,
+      changed: false,
+      output: "[ ] 1 Buy milk now\n[ ] 2 a b c\n[ ] 3 c d e\n[ ] 4 x  y\n[ ] 5 Call  Sam\n[ ] 6 Pay\tbills",
+    });
     expect(data.tasks.map((t) => t.title)).toEqual(titles);
   });
 
@@ -135,11 +156,20 @@ describe("list", () => {
 
 describe("done", () => {
   it("marks an undone task done", () => {
-    const data = fixture();
-    const result = success(commands.done(data, ["2"], NOW));
-    expect(result.output).toBe("Completed task 2");
-    expect(result.changed).toBe(true);
-    expect(result.data).toEqual({ nextId: 3, tasks: [task(1, "Buy milk", true), task(2, "Call Sam", true)] });
+    const data = frozen({
+      nextId: 9,
+      tasks: [task(7, "Water plants", false), task(3, "Call Sam", false), task(5, "Buy milk", true)],
+    });
+    const result = success(commands.done(data, ["3"], NOW));
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        nextId: 9,
+        tasks: [task(7, "Water plants", false), task(3, "Call Sam", true), task(5, "Buy milk", true)],
+      },
+      changed: true,
+      output: "Completed task 3",
+    });
     expect(data.tasks[1]?.done).toBe(false);
   });
 
@@ -152,7 +182,10 @@ describe("done", () => {
   });
 
   it.each(INVALID_IDS)("rejects an invalid id: %s", (_label, args) => {
-    expect(commands.done(fixture(), args, NOW)).toEqual({ ok: false, error: "id must be a positive integer" });
+    expect(commands.done(fixture(), Object.freeze([...args]), NOW)).toEqual({
+      ok: false,
+      error: "id must be a positive integer",
+    });
   });
 
   it.each(UNKNOWN_IDS)("rejects an unknown id: %s", (id) => {
@@ -162,14 +195,24 @@ describe("done", () => {
 
 describe("remove", () => {
   it("removes the task and keeps nextId", () => {
-    const result = success(commands.remove(fixture(), ["2"], NOW));
-    expect(result.output).toBe("Removed task 2");
-    expect(result.changed).toBe(true);
-    expect(result.data).toEqual({ nextId: 3, tasks: [task(1, "Buy milk", true)] });
+    const data = frozen({
+      nextId: 9,
+      tasks: [task(7, "Water plants", false), task(3, "Call Sam", false), task(5, "Buy milk", true)],
+    });
+    const result = success(commands.remove(data, ["3"], NOW));
+    expect(result).toEqual({
+      ok: true,
+      data: { nextId: 9, tasks: [task(7, "Water plants", false), task(5, "Buy milk", true)] },
+      changed: true,
+      output: "Removed task 3",
+    });
   });
 
   it.each(INVALID_IDS)("rejects an invalid id: %s", (_label, args) => {
-    expect(commands.remove(fixture(), args, NOW)).toEqual({ ok: false, error: "id must be a positive integer" });
+    expect(commands.remove(fixture(), Object.freeze([...args]), NOW)).toEqual({
+      ok: false,
+      error: "id must be a positive integer",
+    });
   });
 
   it.each(UNKNOWN_IDS)("rejects an unknown id: %s", (id) => {
@@ -179,8 +222,8 @@ describe("remove", () => {
 
 describe("commands table", () => {
   it("exposes exactly the four commands", () => {
-    // cli dispatches on Object.hasOwn(commands, name), so any extra key would become a command.
-    expect(Object.keys(commands).sort()).toEqual(["add", "done", "list", "remove"]);
+    // cli dispatches on Object.hasOwn(commands, name), so any extra own key, enumerable or not, would become a command.
+    expect(Object.getOwnPropertyNames(commands).sort()).toEqual(["add", "done", "list", "remove"]);
   });
 
   it.each<[name: keyof typeof commands, args: string[]]>([
